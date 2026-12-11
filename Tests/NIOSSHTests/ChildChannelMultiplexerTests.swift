@@ -582,6 +582,30 @@ final class ChildChannelMultiplexerTests: XCTestCase {
         XCTAssertFalse(channel.isActive)
     }
 
+    func testOutboundOpenFailureCarriesItsReasonCode() throws {
+        let harness = self.harnessForbiddingInboundChannels()
+        defer {
+            harness.finish()
+        }
+
+        var childChannel: Channel?
+        harness.multiplexer.createChildChannel(channelType: .session) { channel, _ in
+            childChannel = channel
+            return channel.eventLoop.makeSucceededFuture(())
+        }
+        let channelID = self.assertChannelOpen(harness.flushedMessages.first)
+        let closeError = NIOLoopBoundBox<Error?>(nil, eventLoop: try XCTUnwrap(childChannel).eventLoop)
+        childChannel?.close().whenFailure { closeError.value = $0 }
+
+        XCTAssertNoThrow(
+            try harness.multiplexer.receiveMessage(self.openFailure(originalChannelID: channelID!, reasonCode: 4))
+        )
+        let error = try XCTUnwrap(closeError.value as? NIOSSHError)
+        XCTAssertEqual(error.type, .channelSetupRejected)
+        XCTAssertEqual(error.channelSetupRejectedReasonCode, 4)
+        XCTAssertNil(NIOSSHError.tcpShutdown.channelSetupRejectedReasonCode)
+    }
+
     func testFailingOutboundChannelInitializerDoesNotDoIO() throws {
         let harness = self.harnessForbiddingInboundChannels()
         defer {

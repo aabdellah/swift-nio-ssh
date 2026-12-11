@@ -27,6 +27,11 @@ public struct NIOSSHError: Error {
     public var type: ErrorType
 
     private var diagnostics: String?
+
+    /// The SSH_MSG_CHANNEL_OPEN_FAILURE reason code (RFC 4254 section 5.1) when `type` is
+    /// `channelSetupRejected`, nil for every other error. The peer's free text stays in the
+    /// diagnostics, which are for logs only.
+    public private(set) var channelSetupRejectedReasonCode: UInt32? = nil
 }
 
 // MARK: - Internal helper functions for error construction.
@@ -105,7 +110,9 @@ extension NIOSSHError {
 
     @inline(never)
     internal static func channelSetupRejected(reasonCode: UInt32, reason: String) -> NIOSSHError {
-        NIOSSHError(type: .channelSetupRejected, diagnostics: "Reason: \(reasonCode) \(reason)")
+        var error = NIOSSHError(type: .channelSetupRejected, diagnostics: "Reason: \(reasonCode) \(reason)")
+        error.channelSetupRejectedReasonCode = reasonCode
+        return error
     }
 
     @inline(never)
