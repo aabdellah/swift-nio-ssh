@@ -337,7 +337,7 @@ struct SSHKeyExchangeStateMachine {
         case .keyExchangeInitSent(exchange: var exchanger, let negotiated):
             switch self.role {
             case .client:
-                // RFC 8332: for RSA the wire key-blob prefix ("ssh-rsa") differs
+                // RFC 8332: for RSA the wire key-blob prefix (`ssh-rsa`) differs
                 // from the signature algorithm name ("rsa-sha2-256"/"rsa-sha2-512").
                 // The negotiated value is the signature algorithm name; accept
                 // either form so single-algorithm clients (probeHostKey) work.
@@ -664,10 +664,12 @@ struct SSHKeyExchangeStateMachine {
     private var supportedHostKeyAlgorithms: [Substring] {
         switch self.role {
         case .client(let configuration):
-            // Honor caller-supplied preferred list when non-nil/non-empty; otherwise
-            // fall back to the built-in static list so existing clients are unaffected.
+            // Honor a caller-supplied preferred list when non-nil/non-empty, keeping only the names this
+            // library verifies. A name it cannot verify (`ssh-rsa`, RSA over SHA-1) is never advertised; a
+            // list left empty by that advertises nothing, so negotiation fails with
+            // `keyExchangeNegotiationFailure` instead of widening to the built-in list.
             if let preferred = configuration.preferredHostKeyAlgorithms, !preferred.isEmpty {
-                return preferred
+                return preferred.filter { Self.supportedServerHostKeyAlgorithms.contains($0) }
             }
             return Self.supportedServerHostKeyAlgorithms
         case .server(let configuration):
@@ -735,9 +737,8 @@ extension SSHKeyExchangeStateMachine {
     ///
     /// RSA SHA-2 variants are appended after the ed25519/ECDSA entries (`rsa-sha2-512`
     /// before `rsa-sha2-256`, matching OpenSSH preference). `ssh-rsa` (RFC 8332 legacy
-    /// SHA-1) is deliberately EXCLUDED from the default set — modern OpenSSH disables it
-    /// by default and it is reachable only via an explicit
-    /// `SSHClientConfiguration.preferredHostKeyAlgorithms` opt-in.
+    /// SHA-1) is not supported at all: this list is also the filter applied to
+    /// `SSHClientConfiguration.preferredHostKeyAlgorithms`, so no configuration advertises it.
     static let supportedServerHostKeyAlgorithms: [Substring] = [
         "ssh-ed25519", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp521",
         "rsa-sha2-512", "rsa-sha2-256",

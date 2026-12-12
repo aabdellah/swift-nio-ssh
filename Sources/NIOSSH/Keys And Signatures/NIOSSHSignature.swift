@@ -13,7 +13,6 @@
 //===----------------------------------------------------------------------===//
 
 @preconcurrency import Crypto
-import _CryptoExtras
 import Foundation
 import NIOCore
 import NIOFoundationCompat

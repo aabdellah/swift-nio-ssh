@@ -16,7 +16,6 @@ import Crypto
 import NIOCore
 import NIOEmbedded
 import XCTest
-import _CryptoExtras
 
 @testable import NIOSSH
 
@@ -597,13 +596,13 @@ final class SSHKeyExchangeStateMachineTests: XCTestCase {
         // verify it. Hermetic round-trip (self-consistency only — the interop + golden-vector
         // gates are what prove OpenSSH byte-compatibility; see plan Tasks 6-7, C1 lesson).
         try self.straightforwardCustomHostKeyHandshake(
-            hostKey: .init(rsaSHA512Key: _RSA.Signing.PrivateKey(keySize: .bits2048))
+            hostKey: .init(rsaSHA512Key: NIOSSHRSAPrivateKey(generatingModulusBits: 2048))
         )
     }
 
     func testKeyExchangeUsingRSASHA256HostKeysOnly() throws {
         try self.straightforwardCustomHostKeyHandshake(
-            hostKey: .init(rsaSHA256Key: _RSA.Signing.PrivateKey(keySize: .bits2048))
+            hostKey: .init(rsaSHA256Key: NIOSSHRSAPrivateKey(generatingModulusBits: 2048))
         )
     }
 
@@ -614,7 +613,7 @@ final class SSHKeyExchangeStateMachineTests: XCTestCase {
         // guard; before the list change it fails negotiation. Pins the full guard+verify path.
         let allocator = ByteBufferAllocator()
         let loop = EmbeddedEventLoop()
-        let serverHostKey = NIOSSHPrivateKey(rsaSHA512Key: try _RSA.Signing.PrivateKey(keySize: .bits2048))
+        let serverHostKey = NIOSSHPrivateKey(rsaSHA512Key: try NIOSSHRSAPrivateKey(generatingModulusBits: 2048))
 
         var client = SSHKeyExchangeStateMachine(
             allocator: allocator,
@@ -667,6 +666,48 @@ final class SSHKeyExchangeStateMachineTests: XCTestCase {
         // Client dual-accept guard (ssh-rsa blob vs negotiated rsa-sha2-512) + verify cross-tag
         // (key tagged .rsaSHA256, signature tagged .rsaSHA512) must accept.
         try self.assertGeneratesNewKeysSynchronously(client.handle(keyExchangeReply: wireReply))
+    }
+
+    func testHostOfferingOnlySSHRSAFailsClosed() throws {
+        // A host that offers only `ssh-rsa` (RSA over SHA-1) fails negotiation with the typed error, for a
+        // default client and for one that lists `ssh-rsa` itself: the client never advertises it.
+        let preferences: [[Substring]?] = [nil, ["ssh-rsa"], ["ssh-rsa", "rsa-sha2-256"]]
+        for preferred in preferences {
+            let label = String(describing: preferred)
+            let allocator = ByteBufferAllocator()
+            let loop = EmbeddedEventLoop()
+            var configuration = SSHClientConfiguration(
+                userAuthDelegate: ExplodingAuthDelegate(),
+                serverAuthDelegate: AcceptAllHostKeysDelegate()
+            )
+            configuration.preferredHostKeyAlgorithms = preferred
+            var client = SSHKeyExchangeStateMachine(
+                allocator: allocator,
+                loop: loop,
+                role: .client(configuration),
+                remoteVersion: Constants.version,
+                protectionSchemes: [AES256GCMOpenSSHTransportProtection.self],
+                previousSessionIdentifier: nil
+            )
+            let server = SSHKeyExchangeStateMachine(
+                allocator: allocator,
+                loop: loop,
+                role: .server(.init(hostKeys: [.init(ed25519Key: .init())], userAuthDelegate: DenyAllServerAuthDelegate())),
+                remoteVersion: Constants.version,
+                protectionSchemes: [AES256GCMOpenSSHTransportProtection.self],
+                previousSessionIdentifier: nil
+            )
+
+            var serverMessage = server.createKeyExchangeMessage()
+            serverMessage.serverHostKeyAlgorithms = ["ssh-rsa"]
+            let clientMessage = client.createKeyExchangeMessage()
+            client.send(keyExchange: clientMessage)
+
+            XCTAssertFalse(clientMessage.serverHostKeyAlgorithms.contains("ssh-rsa"), label)
+            XCTAssertThrowsError(try client.handle(keyExchange: serverMessage), label) { error in
+                XCTAssertEqual((error as? NIOSSHError)?.type, .keyExchangeNegotiationFailure, label)
+            }
+        }
     }
 
     func testRSAHostKeyDefaultOrdering() {

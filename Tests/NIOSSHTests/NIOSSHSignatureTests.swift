@@ -58,4 +58,24 @@ final class NIOSSHSignatureTests: XCTestCase {
             XCTAssertEqual((error as? NIOSSHError)?.type, .invalidSSHMessage)
         }
     }
+
+    func testSSHRSASHA1SignatureIsRefused() throws {
+        // `ssh-rsa` names RSA over SHA-1 (RFC 8332 legacy): no signature of that algorithm parses.
+        var buffer = ByteBufferAllocator().buffer(capacity: 300)
+        buffer.writeSSHString(Array("ssh-rsa".utf8))
+        buffer.writeSSHString([UInt8](repeating: 0x5A, count: 256))
+        XCTAssertThrowsError(try buffer.readSSHSignature()) { error in
+            XCTAssertEqual((error as? NIOSSHError)?.type, .unknownSignature)
+        }
+    }
+
+    func testRSASignatureLongerThanTheModulusIsRejected() throws {
+        let key = try NIOSSHRSAPrivateKey(generatingModulusBits: 2048)
+        let message = Array("rsa-sha2-256 length check".utf8)
+        let signature = try key.signature(for: message, hash: .sha256)
+        XCTAssertTrue(key.publicKey.isValidSignature(signature, for: message, hash: .sha256))
+        XCTAssertFalse(key.publicKey.isValidSignature(signature, for: message, hash: .sha512))
+        XCTAssertFalse(key.publicKey.isValidSignature([0] + signature, for: message, hash: .sha256))
+        XCTAssertFalse(key.publicKey.isValidSignature([UInt8](), for: message, hash: .sha256))
+    }
 }

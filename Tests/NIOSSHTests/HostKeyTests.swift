@@ -13,7 +13,7 @@
 //===----------------------------------------------------------------------===//
 
 import Crypto
-import _CryptoExtras
+import Foundation
 import NIOCore
 import NIOFoundationCompat
 import XCTest
@@ -170,8 +170,8 @@ final class HostKeyTests: XCTestCase {
 
     func testPublicRawBytesVerifyRoundTripsRSA() throws {
         try self.assertRawBytesSignVerifyRoundTrips(
-            NIOSSHPrivateKey(rsaSHA256Key: try _RSA.Signing.PrivateKey(keySize: .bits2048)),
-            wrongKey: NIOSSHPrivateKey(rsaSHA256Key: try _RSA.Signing.PrivateKey(keySize: .bits2048)),
+            NIOSSHPrivateKey(rsaSHA256Key: try NIOSSHRSAPrivateKey(generatingModulusBits: 2048)),
+            wrongKey: NIOSSHPrivateKey(rsaSHA256Key: try NIOSSHRSAPrivateKey(generatingModulusBits: 2048)),
             "rsa"
         )
     }
@@ -397,13 +397,152 @@ final class HostKeyTests: XCTestCase {
     }
 
     func testRSAHostKeyIsRecognised() throws {
-        // ssh-rsa is now a RECOGNISED host-key type (C3). A full ssh-rsa blob round-trips
-        // through write/read and reads back as the same recognised RSA public key.
-        let rsa = NIOSSHPrivateKey(rsaSHA256Key: try _RSA.Signing.PrivateKey(keySize: .bits2048))
+        // ssh-rsa is now a RECOGNIZED host-key type (C3). A full ssh-rsa blob round-trips
+        // through write/read and reads back as the same recognized RSA public key.
+        let rsa = NIOSSHPrivateKey(rsaSHA256Key: try NIOSSHRSAPrivateKey(generatingModulusBits: 2048))
         var buffer = ByteBufferAllocator().buffer(capacity: 1024)
         buffer.writeSSHHostKey(rsa.publicKey)
         let parsed = try XCTUnwrap(try buffer.readSSHHostKey())
         XCTAssertEqual(parsed, rsa.publicKey)
+    }
+
+    // MARK: - RSA size floor (2048 bits, counted from the modulus) on every road
+
+    /// A synthetic odd modulus of exactly `bits` bits: the floor check runs before any key math, so the
+    /// value need not be a product of primes.
+    private func syntheticModulus(bits: Int) -> [UInt8] {
+        var modulus = [UInt8](repeating: 0x5A, count: (bits + 7) / 8)
+        let topBits = bits % 8 == 0 ? 8 : bits % 8
+        modulus[0] = UInt8(1 << (topBits - 1)) | 0x01
+        modulus[modulus.count - 1] |= 0x01
+        return modulus
+    }
+
+    private func sshRSABlob(modulus: [UInt8], exponent: [UInt8] = [0x01, 0x00, 0x01]) -> ByteBuffer {
+        var buffer = ByteBufferAllocator().buffer(capacity: modulus.count + 32)
+        buffer.writeSSHString("ssh-rsa".utf8)
+        buffer.writePositiveMPInt(exponent)
+        buffer.writePositiveMPInt(modulus)
+        return buffer
+    }
+
+    private func assertRSASizeRefused(_ body: @autoclosure () throws -> Any, _ label: String, line: UInt = #line) {
+        XCTAssertThrowsError(try body(), label, line: line) { error in
+            XCTAssertEqual((error as? NIOSSHError)?.type, .rsaKeySizeOutOfRange, label, line: line)
+        }
+    }
+
+    func testRSAHostKeyBelow2048BitsIsRefusedOnTheWire() throws {
+        var buffer = self.sshRSABlob(modulus: self.syntheticModulus(bits: 1024))
+        self.assertRSASizeRefused(try buffer.readSSHHostKey() as Any, "1024-bit ssh-rsa host key")
+        // 2047 bits: the floor counts bits from the modulus, not bytes.
+        var oneShort = self.sshRSABlob(modulus: self.syntheticModulus(bits: 2047))
+        self.assertRSASizeRefused(try oneShort.readSSHHostKey() as Any, "2047-bit ssh-rsa host key")
+    }
+
+    func testRSAHostKeyWithLeadingZeroBytesCountsTheModulus() throws {
+        // Zero bytes before a 1024-bit modulus do not lift it over the floor.
+        var buffer = ByteBufferAllocator().buffer(capacity: 512)
+        buffer.writeSSHString("ssh-rsa".utf8)
+        buffer.writePositiveMPInt([0x01, 0x00, 0x01])
+        buffer.writeSSHString([UInt8](repeating: 0, count: 200) + self.syntheticModulus(bits: 1024))
+        self.assertRSASizeRefused(try buffer.readSSHHostKey() as Any, "zero-padded 1024-bit modulus")
+    }
+
+    func testRSAHostKeyAbove16384BitsIsRefused() throws {
+        var buffer = self.sshRSABlob(modulus: self.syntheticModulus(bits: 16385))
+        self.assertRSASizeRefused(try buffer.readSSHHostKey() as Any, "16385-bit ssh-rsa host key")
+    }
+
+    func testRSAPublicKeyComponentsBelow2048BitsAreRefused() throws {
+        self.assertRSASizeRefused(
+            try NIOSSHRSAPublicKey(modulus: self.syntheticModulus(bits: 1024), publicExponent: [0x01, 0x00, 0x01]),
+            "1024-bit public key from components"
+        )
+        let der = RSADER.publicKey(modulus: self.syntheticModulus(bits: 1024), publicExponent: [0x01, 0x00, 0x01])
+        self.assertRSASizeRefused(try NIOSSHRSAPublicKey(pkcs1DERRepresentation: der), "1024-bit RSAPublicKey DER")
+    }
+
+    func testRSAPrivateKeyBelow2048BitsIsRefused() throws {
+        let one: [UInt8] = [0x01]
+        let n = self.syntheticModulus(bits: 1024)
+        let der = RSADER.sequence(
+            [RSADER.integer([]), RSADER.integer(n), RSADER.integer([0x01, 0x00, 0x01])]
+                + Array(repeating: RSADER.integer([0x03]), count: 6)
+        )
+        self.assertRSASizeRefused(try NIOSSHRSAPrivateKey(pkcs1DERRepresentation: der), "1024-bit RSAPrivateKey DER")
+        self.assertRSASizeRefused(
+            try NIOSSHRSAPrivateKey(
+                modulus: n,
+                publicExponent: [0x01, 0x00, 0x01],
+                privateExponent: one,
+                prime1: [0x03],
+                prime2: [0x05],
+                coefficient: one
+            ),
+            "1024-bit private key from OpenSSH components"
+        )
+        self.assertRSASizeRefused(try NIOSSHRSAPrivateKey(generatingModulusBits: 1024), "1024-bit generation")
+    }
+
+    func testRSAComponentsRebuildTheSameKeyAsSecurity() throws {
+        // The CRT exponents derived from (n, e, d, iqmp, p, q) must equal the ones the Security framework
+        // generated: the rebuilt key exports byte-identical PKCS#1 DER.
+        let generated = try NIOSSHRSAPrivateKey(generatingModulusBits: 2048)
+        let der = try generated.pkcs1DERRepresentation()
+        var outer = RSADER.Reader(Array(der))
+        var sequence = try outer.readSequence()
+        _ = try sequence.readInteger()
+        let n = try sequence.readInteger()
+        let e = try sequence.readInteger()
+        let d = try sequence.readInteger()
+        let p = try sequence.readInteger()
+        let q = try sequence.readInteger()
+        _ = try sequence.readInteger()
+        _ = try sequence.readInteger()
+        let iqmp = try sequence.readInteger()
+
+        let rebuilt = try NIOSSHRSAPrivateKey(
+            modulus: n,
+            publicExponent: e,
+            privateExponent: d,
+            prime1: p,
+            prime2: q,
+            coefficient: iqmp
+        )
+        XCTAssertEqual(try rebuilt.pkcs1DERRepresentation(), der)
+        XCTAssertEqual(rebuilt.publicKey, generated.publicKey)
+        XCTAssertEqual(rebuilt.publicKey.modulusBitCount, 2048)
+
+        // A private exponent from another key fails the pairwise check instead of signing garbage.
+        let other = try NIOSSHRSAPrivateKey(generatingModulusBits: 2048)
+        var otherOuter = RSADER.Reader(Array(try other.pkcs1DERRepresentation()))
+        var otherSequence = try otherOuter.readSequence()
+        for _ in 0..<3 { _ = try otherSequence.readInteger() }
+        let otherD = try otherSequence.readInteger()
+        XCTAssertThrowsError(
+            try NIOSSHRSAPrivateKey(
+                modulus: n,
+                publicExponent: e,
+                privateExponent: otherD,
+                prime1: p,
+                prime2: q,
+                coefficient: iqmp
+            )
+        ) { error in
+            XCTAssertEqual((error as? NIOSSHError)?.type, .invalidRSAKey)
+        }
+    }
+
+    func testRSARemainderMatchesSmallValues() {
+        // 65536 mod 7 = 2; 2^64 mod (2^61 - 1) = 8; a value below the modulus is returned unchanged.
+        XCTAssertEqual(RSAInteger.remainder([0x01, 0x00, 0x00], modulo: [0x07]), [0x02])
+        XCTAssertEqual(
+            RSAInteger.remainder([0x01] + [UInt8](repeating: 0, count: 8), modulo: [0x1F] + [UInt8](repeating: 0xFF, count: 7)),
+            [0x08]
+        )
+        XCTAssertEqual(RSAInteger.remainder([0x05], modulo: [0x01, 0x00]), [0x05])
+        XCTAssertEqual(RSAInteger.remainder([0x0E], modulo: [0x07]), [])
     }
 
     func testInvalidDomainParametersForECDSAP256() throws {

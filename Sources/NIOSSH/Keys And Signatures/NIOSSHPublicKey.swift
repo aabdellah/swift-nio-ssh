@@ -13,7 +13,6 @@
 //===----------------------------------------------------------------------===//
 
 @preconcurrency import Crypto
-import _CryptoExtras
 import Foundation
 import NIOCore
 import NIOFoundationCompat
@@ -96,25 +95,20 @@ extension NIOSSHPublicKey {
                 key.isValidSignature(sig, for: digestPtr)
             }
         // RFC 8332 §3: rsa-sha2-256/512 sign SHA-256/512 of the message bytes (here, the
-        // bytes of `digest`, the KEX exchange hash). The Digest overload of isValidSignature
-        // does NOT rehash, so we hash the exchange-hash bytes ourselves before verification —
-        // matching the symmetric `for: bytes` overload and the (now-symmetric) sign path.
+        // bytes of `digest`, the KEX exchange hash). The Security framework's message algorithm
+        // hashes those bytes itself, matching the `for: bytes` overload and the sign path.
         //
         // A host key parsed from a handshake is an `ssh-rsa` wire blob, which `readSSHHostKey`
         // always tags `.rsaSHA256` regardless of the negotiated rsa-sha2-512. Both RSA backing
-        // cases hold the IDENTICAL `_RSA.Signing.PublicKey`, so we select the SHA variant from
+        // cases hold the IDENTICAL `NIOSSHRSAPublicKey`, so we select the SHA variant from
         // the SIGNATURE tag (which carries the correct rsa-sha2-256/512 from the wire) rather
         // than requiring the key tag to equal the signature tag (Option B cross-tag).
         case (.rsaSHA256(let key), .rsaSHA256(let sig)),
             (.rsaSHA512(let key), .rsaSHA256(let sig)):
-            let rsaSig = _RSA.Signing.RSASignature(rawRepresentation: sig.rawBytes)
-            let signedDigest = digest.withUnsafeBytes { SHA256.hash(data: $0) }
-            return key.isValidSignature(rsaSig, for: signedDigest, padding: .insecurePKCS1v1_5)
+            return key.isValidSignature(sig.rawBytes, for: digest.withUnsafeBytes { Data($0) }, hash: .sha256)
         case (.rsaSHA256(let key), .rsaSHA512(let sig)),
             (.rsaSHA512(let key), .rsaSHA512(let sig)):
-            let rsaSig = _RSA.Signing.RSASignature(rawRepresentation: sig.rawBytes)
-            let signedDigest = digest.withUnsafeBytes { SHA512.hash(data: $0) }
-            return key.isValidSignature(rsaSig, for: signedDigest, padding: .insecurePKCS1v1_5)
+            return key.isValidSignature(sig.rawBytes, for: digest.withUnsafeBytes { Data($0) }, hash: .sha512)
         case (.certified(let key), _):
             return key.isValidSignature(signature, for: digest)
         case (.ed25519, _),
@@ -154,17 +148,13 @@ extension NIOSSHPublicKey {
         // RSA cross-tag (same Option B as the Digest overload): a host key parsed from the wire
         // is an `ssh-rsa` blob always tagged `.rsaSHA256`, so select the SHA variant from the
         // SIGNATURE tag rather than requiring key tag == sig tag. Both RSA backing cases hold
-        // the identical `_RSA.Signing.PublicKey`.
+        // the identical `NIOSSHRSAPublicKey`.
         case (.rsaSHA256(let key), .rsaSHA256(let sig)),
             (.rsaSHA512(let key), .rsaSHA256(let sig)):
-            let rsaSig = _RSA.Signing.RSASignature(rawRepresentation: sig.rawBytes)
-            let digest = SHA256.hash(data: bytes.readableBytesView)
-            return key.isValidSignature(rsaSig, for: digest, padding: .insecurePKCS1v1_5)
+            return key.isValidSignature(sig.rawBytes, for: bytes.readableBytesView, hash: .sha256)
         case (.rsaSHA256(let key), .rsaSHA512(let sig)),
             (.rsaSHA512(let key), .rsaSHA512(let sig)):
-            let rsaSig = _RSA.Signing.RSASignature(rawRepresentation: sig.rawBytes)
-            let digest = SHA512.hash(data: bytes.readableBytesView)
-            return key.isValidSignature(rsaSig, for: digest, padding: .insecurePKCS1v1_5)
+            return key.isValidSignature(sig.rawBytes, for: bytes.readableBytesView, hash: .sha512)
         case (.certified(let key), _):
             return key.isValidSignature(signature, for: bytes)
         case (.ed25519, _),
@@ -190,13 +180,9 @@ extension NIOSSHPublicKey {
         case (.ecdsaP521(let key), .ecdsaP521(let sig)):
             return key.isValidSignature(sig, for: payload.bytes.readableBytesView)
         case (.rsaSHA256(let key), .rsaSHA256(let sig)):
-            let rsaSig = _RSA.Signing.RSASignature(rawRepresentation: sig.rawBytes)
-            let digest = SHA256.hash(data: payload.bytes.readableBytesView)
-            return key.isValidSignature(rsaSig, for: digest, padding: .insecurePKCS1v1_5)
+            return key.isValidSignature(sig.rawBytes, for: payload.bytes.readableBytesView, hash: .sha256)
         case (.rsaSHA512(let key), .rsaSHA512(let sig)):
-            let rsaSig = _RSA.Signing.RSASignature(rawRepresentation: sig.rawBytes)
-            let digest = SHA512.hash(data: payload.bytes.readableBytesView)
-            return key.isValidSignature(rsaSig, for: digest, padding: .insecurePKCS1v1_5)
+            return key.isValidSignature(sig.rawBytes, for: payload.bytes.readableBytesView, hash: .sha512)
         case (.certified(let key), _):
             return key.isValidSignature(signature, for: payload)
         case (.ed25519, _),
@@ -218,8 +204,8 @@ extension NIOSSHPublicKey {
         case ecdsaP256(P256.Signing.PublicKey)
         case ecdsaP384(P384.Signing.PublicKey)
         case ecdsaP521(P521.Signing.PublicKey)
-        case rsaSHA256(_RSA.Signing.PublicKey)
-        case rsaSHA512(_RSA.Signing.PublicKey)
+        case rsaSHA256(NIOSSHRSAPublicKey)
+        case rsaSHA512(NIOSSHRSAPublicKey)
         case certified(NIOSSHCertifiedPublicKey)  // This case recursively contains `NIOSSHPublicKey`.
     }
 
@@ -291,9 +277,9 @@ extension NIOSSHPublicKey.BackingKey: Equatable {
         case (.ecdsaP521(let lhs), .ecdsaP521(let rhs)):
             return lhs.rawRepresentation == rhs.rawRepresentation
         case (.rsaSHA256(let lhs), .rsaSHA256(let rhs)):
-            return lhs.derRepresentation == rhs.derRepresentation
+            return lhs == rhs
         case (.rsaSHA512(let lhs), .rsaSHA512(let rhs)):
-            return lhs.derRepresentation == rhs.derRepresentation
+            return lhs == rhs
         case (.certified(let lhs), .certified(let rhs)):
             return lhs == rhs
         case (.ed25519, _),
@@ -328,10 +314,10 @@ extension NIOSSHPublicKey.BackingKey: Hashable {
             hasher.combine(pkey)
         case .rsaSHA256(let pkey):
             hasher.combine(6)
-            hasher.combine(pkey.derRepresentation)
+            hasher.combine(pkey)
         case .rsaSHA512(let pkey):
             hasher.combine(7)
-            hasher.combine(pkey.derRepresentation)
+            hasher.combine(pkey)
         }
     }
 }
@@ -454,12 +440,11 @@ extension ByteBuffer {
         return writtenBytes
     }
 
-    private mutating func writeRSAPublicKey(baseKey: _RSA.Signing.PublicKey) -> Int {
+    private mutating func writeRSAPublicKey(baseKey: NIOSSHRSAPublicKey) -> Int {
         // For RSA, the key format is mpint e (public exponent) followed by mpint n (modulus).
-        let primitives = try! baseKey.getKeyPrimitives()
         var writtenBytes = 0
-        writtenBytes += self.writePositiveMPInt(primitives.publicExponent)
-        writtenBytes += self.writePositiveMPInt(primitives.modulus)
+        writtenBytes += self.writePositiveMPInt(baseKey.publicExponent)
+        writtenBytes += self.writePositiveMPInt(baseKey.modulus)
         return writtenBytes
     }
 
@@ -481,10 +466,14 @@ extension ByteBuffer {
             return nil
         }
 
-        let key = try _RSA.Signing.PublicKey(
-            n: Data(nBytes.readableBytesView),
-            e: Data(eBytes.readableBytesView)
-        )
+        // An mpint with its high bit set is negative (RFC 4251 §5): no RSA component is.
+        guard eBytes.readableBytesView.first.map({ $0 & 0x80 == 0 }) ?? true,
+            nBytes.readableBytesView.first.map({ $0 & 0x80 == 0 }) ?? true
+        else {
+            throw NIOSSHError.invalidRSAKey(reason: "negative mpint")
+        }
+        // The initializer refuses a modulus outside 2048...16384 bits with `rsaKeySizeOutOfRange`.
+        let key = try NIOSSHRSAPublicKey(modulus: nBytes.readableBytesView, publicExponent: eBytes.readableBytesView)
         switch variant {
         case .sha256:
             return NIOSSHPublicKey(backingKey: .rsaSHA256(key))

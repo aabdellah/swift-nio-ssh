@@ -13,7 +13,6 @@
 //===----------------------------------------------------------------------===//
 
 import Crypto
-import _CryptoExtras
 import Dispatch
 import NIOCore
 

@@ -13,7 +13,6 @@
 //===----------------------------------------------------------------------===//
 
 @preconcurrency import Crypto
-import _CryptoExtras
 import NIOCore
 
 #if canImport(FoundationEssentials)
@@ -53,11 +52,13 @@ public struct NIOSSHPrivateKey: Sendable {
         self.backingKey = .ecdsaP521(key)
     }
 
-    public init(rsaSHA256Key key: _RSA.Signing.PrivateKey) {
+    /// An RSA key that signs with `rsa-sha2-256` (RFC 8332).
+    public init(rsaSHA256Key key: NIOSSHRSAPrivateKey) {
         self.backingKey = .rsaSHA256(key)
     }
 
-    public init(rsaSHA512Key key: _RSA.Signing.PrivateKey) {
+    /// An RSA key that signs with `rsa-sha2-512` (RFC 8332).
+    public init(rsaSHA512Key key: NIOSSHRSAPrivateKey) {
         self.backingKey = .rsaSHA512(key)
     }
 
@@ -91,7 +92,7 @@ public struct NIOSSHPrivateKey: Sendable {
 
     /// The underlying RSA key + whether it is currently tagged SHA-512, or nil for
     /// non-RSA keys. Used to re-wrap with a different RFC 8332 signature variant.
-    internal var rsaKeyAndIsSHA512: (key: _RSA.Signing.PrivateKey, isSHA512: Bool)? {
+    internal var rsaKeyAndIsSHA512: (key: NIOSSHRSAPrivateKey, isSHA512: Bool)? {
         switch self.backingKey {
         case .rsaSHA256(let key): return (key, false)
         case .rsaSHA512(let key): return (key, true)
@@ -107,8 +108,8 @@ extension NIOSSHPrivateKey {
         case ecdsaP256(P256.Signing.PrivateKey)
         case ecdsaP384(P384.Signing.PrivateKey)
         case ecdsaP521(P521.Signing.PrivateKey)
-        case rsaSHA256(_RSA.Signing.PrivateKey)
-        case rsaSHA512(_RSA.Signing.PrivateKey)
+        case rsaSHA256(NIOSSHRSAPrivateKey)
+        case rsaSHA512(NIOSSHRSAPrivateKey)
 
         #if canImport(Darwin)
         case secureEnclaveP256(SecureEnclave.P256.Signing.PrivateKey)
@@ -141,17 +142,13 @@ extension NIOSSHPrivateKey {
             return NIOSSHSignature(backingSignature: .ecdsaP521(signature))
         case .rsaSHA256(let key):
             // RFC 8332 §3: rsa-sha2-256 signs SHA-256 OF the message bytes (here the exchange
-            // hash). The Digest overload of `_RSA.Signing.PrivateKey.signature(for:padding:)`
-            // does NOT rehash — it treats the supplied bytes as the FINAL hash and PKCS#1-pads
-            // with the SHA-256 DigestInfo OID. So we must hand it SHA-256(H), not H, to stay
+            // hash H). The Security framework's message algorithm hashes H itself, which keeps this
             // symmetric with isValidSignature(_:for: digest) and OpenSSH (mirrors `sign(_ payload:)`).
-            let signedDigest = digest.withUnsafeBytes { SHA256.hash(data: $0) }
-            let signature = try key.signature(for: signedDigest, padding: .insecurePKCS1v1_5)
-            return NIOSSHSignature(backingSignature: .rsaSHA256(.data(signature.rawRepresentation)))
+            let message = digest.withUnsafeBytes { Data($0) }
+            return NIOSSHSignature(backingSignature: .rsaSHA256(.data(try key.signature(for: message, hash: .sha256))))
         case .rsaSHA512(let key):
-            let signedDigest = digest.withUnsafeBytes { SHA512.hash(data: $0) }
-            let signature = try key.signature(for: signedDigest, padding: .insecurePKCS1v1_5)
-            return NIOSSHSignature(backingSignature: .rsaSHA512(.data(signature.rawRepresentation)))
+            let message = digest.withUnsafeBytes { Data($0) }
+            return NIOSSHSignature(backingSignature: .rsaSHA512(.data(try key.signature(for: message, hash: .sha512))))
 
         #if canImport(Darwin)
         case .secureEnclaveP256(let key):
@@ -178,13 +175,11 @@ extension NIOSSHPrivateKey {
             let signature = try key.signature(for: payload.bytes.readableBytesView)
             return NIOSSHSignature(backingSignature: .ecdsaP521(signature))
         case .rsaSHA256(let key):
-            let digest = SHA256.hash(data: payload.bytes.readableBytesView)
-            let signature = try key.signature(for: digest, padding: .insecurePKCS1v1_5)
-            return NIOSSHSignature(backingSignature: .rsaSHA256(.data(signature.rawRepresentation)))
+            let message = Data(payload.bytes.readableBytesView)
+            return NIOSSHSignature(backingSignature: .rsaSHA256(.data(try key.signature(for: message, hash: .sha256))))
         case .rsaSHA512(let key):
-            let digest = SHA512.hash(data: payload.bytes.readableBytesView)
-            let signature = try key.signature(for: digest, padding: .insecurePKCS1v1_5)
-            return NIOSSHSignature(backingSignature: .rsaSHA512(.data(signature.rawRepresentation)))
+            let message = Data(payload.bytes.readableBytesView)
+            return NIOSSHSignature(backingSignature: .rsaSHA512(.data(try key.signature(for: message, hash: .sha512))))
         #if canImport(Darwin)
         case .secureEnclaveP256(let key):
             let signature = try key.signature(for: payload.bytes.readableBytesView)

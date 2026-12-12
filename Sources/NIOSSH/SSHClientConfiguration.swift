@@ -94,20 +94,20 @@ public struct SSHClientConfiguration {
 
     /// Restrict host-key algorithm negotiation to this ordered list.
     ///
-    /// When non-nil and non-empty, the client advertises only these algorithms in
-    /// its SSH_MSG_KEXINIT `server_host_key_algorithms` field. The server must
-    /// advertise at least one algorithm from this list; if there is no overlap the
-    /// connection fails with `NIOSSHError.keyExchangeNegotiationFailure`.
+    /// When non-nil and non-empty, the client advertises only the algorithms in this
+    /// list that the library supports, in its SSH_MSG_KEXINIT `server_host_key_algorithms`
+    /// field. Unsupported names, `ssh-rsa` (RSA over SHA-1) among them, are dropped
+    /// and never advertised. The server must advertise at least one remaining algorithm;
+    /// if there is no overlap the connection fails with
+    /// `NIOSSHError.keyExchangeNegotiationFailure`.
     ///
     /// Pass `nil` (the default) to use the library's built-in algorithm list, which
-    /// is `ssh-ed25519`, the three ECDSA curves, then `rsa-sha2-512` and `rsa-sha2-256`
-    /// (RSA SHA-2 host keys are verified by default). `ssh-rsa` (RFC 8332 legacy SHA-1)
-    /// is NOT in the default set and is reachable only by listing it here explicitly;
-    /// note that `ssh-rsa` signature *verification* is not currently implemented.
+    /// is `ssh-ed25519`, the three ECDSA curves, then `rsa-sha2-512` and `rsa-sha2-256`.
+    /// RSA host keys must have a modulus of at least 2048 bits.
     ///
-    /// Wire-format names: `"ssh-ed25519"`, `"ecdsa-sha2-nistp256"`,
+    /// Supported wire-format names: `"ssh-ed25519"`, `"ecdsa-sha2-nistp256"`,
     /// `"ecdsa-sha2-nistp384"`, `"ecdsa-sha2-nistp521"`,
-    /// `"rsa-sha2-256"`, `"rsa-sha2-512"`, `"ssh-rsa"`.
+    /// `"rsa-sha2-256"`, `"rsa-sha2-512"`.
     public var preferredHostKeyAlgorithms: [Substring]?
 
     public init(

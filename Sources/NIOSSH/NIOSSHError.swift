@@ -170,6 +170,25 @@ extension NIOSSHError {
     internal static func invalidCertificate(diagnostics: String) -> NIOSSHError {
         NIOSSHError(type: .invalidCertificate, diagnostics: diagnostics)
     }
+
+    /// An RSA modulus outside the accepted range. The diagnostics carry only the bit count, never key bytes.
+    @inline(never)
+    internal static func rsaKeySizeOutOfRange(modulusBits: Int) -> NIOSSHError {
+        NIOSSHError(type: .rsaKeySizeOutOfRange, diagnostics: "modulus bits \(modulusBits)")
+    }
+
+    /// A malformed RSA key. `reason` is a fixed token naming the failed check, never key bytes or input text.
+    @inline(never)
+    internal static func invalidRSAKey(reason: StaticString) -> NIOSSHError {
+        NIOSSHError(type: .invalidRSAKey, diagnostics: "\(reason)")
+    }
+
+    /// The Security framework refused an RSA operation. Only the fixed operation token and the
+    /// error code are kept: the framework's own text is not echoed.
+    @inline(never)
+    internal static func rsaOperationFailed(operation: StaticString, code: Int?) -> NIOSSHError {
+        NIOSSHError(type: .rsaOperationFailed, diagnostics: "\(operation)\(code.map { " code \($0)" } ?? "")")
+    }
 }
 
 // MARK: - NIOSSHError CustomStringConvertible conformance.
@@ -217,6 +236,9 @@ extension NIOSSHError {
             case invalidHostKeyForKeyExchange
             case invalidOpenSSHPublicKey
             case invalidCertificate
+            case rsaKeySizeOutOfRange
+            case invalidRSAKey
+            case rsaOperationFailed
         }
 
         private var base: Base
@@ -317,6 +339,15 @@ extension NIOSSHError {
 
         /// A certificate failed validation.
         public static let invalidCertificate: ErrorType = .init(.invalidCertificate)
+
+        /// An RSA key's modulus is below the 2048-bit floor or above the 16384-bit ceiling.
+        public static let rsaKeySizeOutOfRange: ErrorType = .init(.rsaKeySizeOutOfRange)
+
+        /// An RSA key is malformed or its private and public halves do not match.
+        public static let invalidRSAKey: ErrorType = .init(.invalidRSAKey)
+
+        /// The Security framework refused an RSA key creation, signing or export.
+        public static let rsaOperationFailed: ErrorType = .init(.rsaOperationFailed)
     }
 }
 
