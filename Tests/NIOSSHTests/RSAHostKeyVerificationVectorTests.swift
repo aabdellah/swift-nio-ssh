@@ -193,4 +193,63 @@ final class RSAHostKeyVerificationVectorTests: XCTestCase {
         // The 512 signature evaluated with SHA-256 inner hash must fail.
         XCTAssertFalse(hostKey.isValidSignature(mislabeled, for: h))
     }
+
+    // MARK: - 2048-bit vectors on NIOSSHRSAPublicKey, one signature with a leading zero byte
+
+    /// PKCS#1 `RSAPublicKey` DER of a 2048-bit key OpenSSL generated for this test only; its private half
+    /// was deleted. Signatures: `openssl dgst -sha256|-sha512 -sign <key> <message>`, each re-verified with
+    /// `openssl dgst -verify` ("Verified OK") before being committed. The message was chosen so that the
+    /// SHA-256 signature starts with a zero byte, which an SSH peer may send stripped.
+    static let leadingZeroKeyDERB64 =
+        "MIIBCgKCAQEAvmS4Tt7dhznt2N5lHiwrY7eBRdWoGbSvQFrvipPJQKxkeA65Z38OtCRP2P/pmQnd4EkecI57ZL/Q"
+        + "nFFGsPrsyQ5/Hdg8PrbHSXRu2a8FipvS4Wd/wG6tBKm7TN+7QURSqA3woqkoQ7q/6Pvq+fNQapqRylQoYdfWePsn"
+        + "hvqI4C8Wd/VZY/edXtDZ/BXeKs65etm32ynHvGhuuKcAzCaM2Ie03SvVWdw5f3CGKrWQofiB8ZLlfO2QhhEaHP9W"
+        + "Fm54AmgpGn3oAeRktVzVpzkhavpKfrvtMh05N1oNxNsx99sAPc+vAehWOkGaJeYQachMZ5h5PB/Jmt63i+AwLmHU"
+        + "vwIDAQAB"
+
+    static let leadingZeroMessage = "nio-ssh rsa leading-zero vector 1264"
+
+    /// The 256-byte RSASSA-PKCS1-v1_5 SHA-256 signature; its first byte is 0x00.
+    static let leadingZeroSignature256B64 =
+        "AL32wVkq+tzlnXpjv7XZdNqHHtIt8TR5g449D89/Mli82mQBU+NRo5iORJ4Q0l5c4dcvhkuuhcpIG+Ro6XyiXrVy"
+        + "wxVdFGaUyfnoeYGWzsJZltweW6FUDmzswhmS/OBorY0ZrNFgC7VzXkVHzdMUYECKBnHEiPF4krn8zFmNiie4Y4iH"
+        + "AInlXtF+2W9XL6qrQnG+pkCcQ9En6KESeBF29pQ5UX+HhhAzeSh7Ae34OoHZNme7uf/cFGlHZMr7yeLhwI4IlBoj"
+        + "l2Btb8Na935YJI7mQrpyIBLP/rS1Bb5dEkcuayEab4+33GaddfTzFY4Exv9Pq3oFcM+3Xw9JdWBp8Q=="
+
+    /// The RSASSA-PKCS1-v1_5 SHA-512 signature over the same message.
+    static let leadingZeroSignature512B64 =
+        "QAYBSS3GOvXgmz5hZp7jshuLG7NccMAjfnQ+PhkBwps+v96XDa4f3FDCEHjXHvv8rdjSkjBFeUjmkeHkNQvP7XtX"
+        + "RKOeH+EZCCSpd8JNf0Zn3j+FR0wV6wdEVPCX81cAxB/Ozr4cwq/A7TS4dBnfuZaZVXWDSORzVbNPAjCqNSpoy5rd"
+        + "olBtUFy+wyJA2R9ekMqVWWznOaG75w5efi5ItYQioBwvW7WZFaDhd71YMFn9ZKRKUt0KIIWEoXfD+ZHXF+Vwhny0"
+        + "JhphTB867HFQS4uLMxGy/VhWtBGk1B/hZCXtrQSkwE1oB1ogD8YLM9gbdO9CL6zuFAiCyQI3UO4qRw=="
+
+    private func leadingZeroKey() throws -> NIOSSHRSAPublicKey {
+        try NIOSSHRSAPublicKey(pkcs1DERRepresentation: try XCTUnwrap(Data(base64Encoded: Self.leadingZeroKeyDERB64)))
+    }
+
+    func testFixedSHA256SignatureWithLeadingZeroVerifiesFullAndStripped() throws {
+        let key = try self.leadingZeroKey()
+        XCTAssertEqual(key.modulusBitCount, 2048)
+        let signature = try XCTUnwrap(Data(base64Encoded: Self.leadingZeroSignature256B64))
+        XCTAssertEqual(signature.count, 256)
+        XCTAssertEqual(signature.first, 0x00)
+        let message = Data(Self.leadingZeroMessage.utf8)
+
+        XCTAssertTrue(key.isValidSignature(signature, for: message, hash: .sha256))
+        // Stripped of its zero byte, the signature is left-padded back to the modulus length.
+        XCTAssertTrue(key.isValidSignature(signature.dropFirst(), for: message, hash: .sha256))
+        XCTAssertFalse(key.isValidSignature(signature, for: message, hash: .sha512))
+        XCTAssertFalse(key.isValidSignature(signature.dropFirst(), for: Data("tampered".utf8), hash: .sha256))
+        // Longer than the modulus: refused, never truncated.
+        XCTAssertFalse(key.isValidSignature([0x00] + signature, for: message, hash: .sha256))
+    }
+
+    func testFixedSHA512SignatureVerifiesOnlyAsSHA512() throws {
+        let key = try self.leadingZeroKey()
+        let signature = try XCTUnwrap(Data(base64Encoded: Self.leadingZeroSignature512B64))
+        let message = Data(Self.leadingZeroMessage.utf8)
+
+        XCTAssertTrue(key.isValidSignature(signature, for: message, hash: .sha512))
+        XCTAssertFalse(key.isValidSignature(signature, for: message, hash: .sha256))
+    }
 }

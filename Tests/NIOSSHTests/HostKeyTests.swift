@@ -485,6 +485,151 @@ final class HostKeyTests: XCTestCase {
         self.assertRSASizeRefused(try NIOSSHRSAPrivateKey(generatingModulusBits: 1024), "1024-bit generation")
     }
 
+    // MARK: - RSA public exponent: odd, at least 3, at most 33 bits, on every road
+
+    private func assertInvalidRSAKey(
+        _ body: @autoclosure () throws -> Any,
+        reason: String,
+        _ label: String,
+        line: UInt = #line
+    ) {
+        XCTAssertThrowsError(try body(), label, line: line) { error in
+            XCTAssertEqual((error as? NIOSSHError)?.type, .invalidRSAKey, label, line: line)
+            XCTAssertEqual(String(describing: error), "NIOSSHError.invalidRSAKey: \(reason)", label, line: line)
+        }
+    }
+
+    /// Exponents every road must refuse, with the reason the one validator gives. A 2048-bit exponent costs
+    /// about 2048 modular squarings per verify instead of 17.
+    private var refusedExponents: [(label: String, exponent: [UInt8], reason: String)] {
+        [
+            ("2048-bit exponent", self.syntheticModulus(bits: 2048), "public exponent too large"),
+            ("34-bit exponent", [0x02, 0x00, 0x00, 0x00, 0x01], "public exponent too large"),
+            ("even exponent 65536", [0x01, 0x00, 0x00], "public exponent is even"),
+            ("zero exponent", [0x00], "public exponent is even"),
+            ("empty exponent", [], "public exponent is even"),
+            ("exponent 1", [0x01], "public exponent below 3"),
+        ]
+    }
+
+    func testRSAPublicExponentIsBoundedOnEveryRoad() throws {
+        let n = self.syntheticModulus(bits: 2048)
+        let one: [UInt8] = [0x01]
+        for (label, e, reason) in self.refusedExponents {
+            self.assertInvalidRSAKey(
+                try NIOSSHRSAPublicKey(modulus: n, publicExponent: e),
+                reason: reason,
+                "components: \(label)"
+            )
+            self.assertInvalidRSAKey(
+                try NIOSSHRSAPublicKey(pkcs1DERRepresentation: RSADER.publicKey(modulus: n, publicExponent: e)),
+                reason: reason,
+                "RSAPublicKey DER: \(label)"
+            )
+            var wire = self.sshRSABlob(modulus: n, exponent: e)
+            self.assertInvalidRSAKey(try wire.readSSHHostKey() as Any, reason: reason, "ssh-rsa wire key: \(label)")
+            let privateDER = RSADER.sequence(
+                [RSADER.integer([]), RSADER.integer(n), RSADER.integer(e)]
+                    + Array(repeating: RSADER.integer([0x03]), count: 6)
+            )
+            self.assertInvalidRSAKey(
+                try NIOSSHRSAPrivateKey(pkcs1DERRepresentation: privateDER),
+                reason: reason,
+                "RSAPrivateKey DER: \(label)"
+            )
+            self.assertInvalidRSAKey(
+                try NIOSSHRSAPrivateKey(
+                    modulus: n,
+                    publicExponent: e,
+                    privateExponent: one,
+                    prime1: [0x03],
+                    prime2: [0x05],
+                    coefficient: one
+                ),
+                reason: reason,
+                "OpenSSH components: \(label)"
+            )
+        }
+    }
+
+    func testRSAPublicExponentAt33BitsIsAccepted() throws {
+        // 2^32 + 1 is 33 bits: the bound itself is accepted, under a real 2048-bit modulus.
+        let real = try NIOSSHRSAPrivateKey(generatingModulusBits: 2048).publicKey
+        let key = try NIOSSHRSAPublicKey(modulus: real.modulus, publicExponent: [0x01, 0x00, 0x00, 0x00, 0x01])
+        XCTAssertEqual(key.publicExponent, [0x01, 0x00, 0x00, 0x00, 0x01])
+        XCTAssertEqual(NIOSSHRSAPublicKey.maximumPublicExponentBits, 33)
+        XCTAssertEqual(try NIOSSHRSAPublicKey(modulus: real.modulus, publicExponent: [0x03]).publicExponent, [0x03])
+    }
+
+    func testRSAPrivateComponentLongerThanTheModulusIsRefused() throws {
+        // Checked by byte length before any arithmetic or Security framework import, on both private roads.
+        let n = self.syntheticModulus(bits: 2048)
+        let e: [UInt8] = [0x01, 0x00, 0x01]
+        let long = [0x01] + n
+        let short: [UInt8] = [0x03]
+        for position in 0..<6 {
+            var components = Array(repeating: short, count: 6)
+            components[position] = long
+            let der = RSADER.sequence(
+                [RSADER.integer([]), RSADER.integer(n), RSADER.integer(e)] + components.map { RSADER.integer($0) }
+            )
+            self.assertInvalidRSAKey(
+                try NIOSSHRSAPrivateKey(pkcs1DERRepresentation: der),
+                reason: "private component longer than the modulus",
+                "RSAPrivateKey DER component \(position)"
+            )
+        }
+        for position in 0..<4 {
+            var components = Array(repeating: short, count: 4)
+            components[position] = long
+            self.assertInvalidRSAKey(
+                try NIOSSHRSAPrivateKey(
+                    modulus: n,
+                    publicExponent: e,
+                    privateExponent: components[0],
+                    prime1: components[1],
+                    prime2: components[2],
+                    coefficient: components[3]
+                ),
+                reason: "private component longer than the modulus",
+                "OpenSSH component \(position)"
+            )
+        }
+    }
+
+    // MARK: - RSADER.Reader refuses every malformed PKCS#1 shape
+
+    func testMalformedRSAPublicKeyDERIsRefused() throws {
+        let n = RSADER.integer(self.syntheticModulus(bits: 2048))
+        let e = RSADER.integer([0x01, 0x00, 0x01])
+        let body = n + e
+        // The long form of the SEQUENCE length (body is 2048 bits plus a few bytes: two length bytes).
+        let lengthBytes: [UInt8] = [UInt8(body.count >> 8), UInt8(body.count & 0xFF)]
+        let valid = [0x30, 0x82] + lengthBytes + body
+        XCTAssertNoThrow(try NIOSSHRSAPublicKey(pkcs1DERRepresentation: valid))
+
+        let cases: [(label: String, der: [UInt8], reason: String)] = [
+            ("negative INTEGER", [0x30, 0x82] + lengthBytes.adding(-2) + n + [0x02, 0x01, 0x81], "negative DER INTEGER"),
+            ("non-minimal INTEGER", [0x30, 0x82] + lengthBytes.adding(1) + n + [0x02, 0x04, 0x00, 0x01, 0x00, 0x01],
+                "non-minimal DER INTEGER"),
+            ("empty INTEGER", [0x30, 0x82] + lengthBytes.adding(-3) + n + [0x02, 0x00], "empty DER INTEGER"),
+            ("non-minimal length", [0x30, 0x82] + lengthBytes.adding(1) + n + [0x02, 0x81, 0x03, 0x01, 0x00, 0x01],
+                "non-minimal DER length"),
+            ("indefinite length", [0x30, 0x80] + body + [0x00, 0x00], "invalid DER length"),
+            ("five-byte length of length", [0x30, 0x85, 0x00, 0x00, 0x00] + lengthBytes + body, "invalid DER length"),
+            ("length with a leading zero byte", [0x30, 0x83, 0x00] + lengthBytes + body, "invalid DER length"),
+            ("trailing bytes after the SEQUENCE", valid + [0x00], "trailing bytes after RSAPublicKey"),
+            ("a third INTEGER in the SEQUENCE", [0x30, 0x82] + lengthBytes.adding(3) + body + [0x02, 0x01, 0x03],
+                "trailing bytes after RSAPublicKey"),
+            ("wrong outer tag", [0x31, 0x82] + lengthBytes + body, "unexpected DER tag"),
+            ("truncated value", Array(valid.dropLast()), "truncated DER value"),
+            ("truncated length", [0x30], "truncated DER length"),
+        ]
+        for (label, der, reason) in cases {
+            self.assertInvalidRSAKey(try NIOSSHRSAPublicKey(pkcs1DERRepresentation: der), reason: reason, label)
+        }
+    }
+
     func testRSAComponentsRebuildTheSameKeyAsSecurity() throws {
         // The CRT exponents derived from (n, e, d, iqmp, p, q) must equal the ones the Security framework
         // generated: the rebuilt key exports byte-identical PKCS#1 DER.
@@ -646,5 +791,13 @@ final class HostKeyTests: XCTestCase {
         let expectedKeyData =
             "\(label) \(keyBuffer.readData(length: keyBuffer.readableBytes)!.base64EncodedString())\(comment)"
         XCTAssertEqual(keyData, expectedKeyData)
+    }
+}
+
+extension Array where Element == UInt8 {
+    /// A two-byte big-endian length adjusted by `delta`, for building malformed DER around a valid body.
+    fileprivate func adding(_ delta: Int) -> [UInt8] {
+        let value = (Int(self[0]) << 8 | Int(self[1])) + delta
+        return [UInt8(value >> 8), UInt8(value & 0xFF)]
     }
 }

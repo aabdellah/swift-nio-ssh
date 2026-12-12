@@ -34,17 +34,28 @@ public enum NIOSSHRSASignatureHash: Sendable, Hashable {
 
 /// An RSA public key held by the Security framework.
 ///
-/// Every initializer checks the modulus size: counted in bits from the modulus with its leading zero
-/// bytes stripped, it must lie in `minimumModulusBits...maximumModulusBits`. A key outside that range
-/// throws `NIOSSHError.ErrorType.rsaKeySizeOutOfRange`, so no road (wire host key, certificate, user key,
-/// generated key) can hold one. The key lives in memory only: no keychain item is created.
+/// Every initializer runs one validator before the Security framework sees the key. The modulus, counted in
+/// bits with its leading zero bytes stripped, must lie in `minimumModulusBits...maximumModulusBits`, or the
+/// key throws `NIOSSHError.ErrorType.rsaKeySizeOutOfRange`. The public exponent must be odd, at least 3 and
+/// at most `maximumPublicExponentBits` bits long, or the key throws `invalidRSAKey`. No road (wire host
+/// key, certificate, user key, generated key) can hold a key outside those bounds. The key lives in memory
+/// only: no keychain item is created.
 public struct NIOSSHRSAPublicKey: Sendable {
-    /// The smallest modulus accepted, in bits. This is OpenSSH's `RequiredRSASize` default.
+    /// The smallest modulus accepted, in bits: 2048, stricter than OpenSSH's `RequiredRSASize` default of
+    /// 1024 (ssh-client-kit#163).
     public static let minimumModulusBits = 2048
 
     /// The largest modulus accepted, in bits. This is OpenSSH's `SSH_RSA_MAXIMUM_MODULUS_SIZE`; it bounds
     /// the work a server-supplied key can cause.
     public static let maximumModulusBits = 16384
+
+    /// The longest public exponent accepted, in bits. A verify costs one modular squaring per bit of e, so
+    /// this bounds the work a server-supplied key can cause. It is BoringSSL's `kMaxExponentBits`
+    /// (crypto/fipsmodule/rsa/rsa_impl.cc.inc), which the swift-crypto RSA this type replaces enforced.
+    /// OpenSSH defers to libcrypto: its `ssh_rsa_deserialize_private` applies OpenSSL's
+    /// `OPENSSL_RSA_MAX_PUBEXP_BITS` (64) above `OPENSSL_RSA_SMALL_MODULUS_BITS` (3072), so 33 bits is
+    /// the stricter bound, and it holds at every modulus size. Real keys use 65537 (17 bits) or 3.
+    public static let maximumPublicExponentBits = 33
 
     /// The modulus n as a big-endian magnitude with no leading zero bytes.
     public let modulus: [UInt8]
@@ -114,8 +125,15 @@ public struct NIOSSHRSAPublicKey: Sendable {
         guard let lastN = n.last, lastN & 1 == 1 else {
             throw NIOSSHError.invalidRSAKey(reason: "even modulus")
         }
-        guard let lastE = e.last, lastE & 1 == 1, !(e.count == 1 && lastE < 3), e.count <= n.count else {
-            throw NIOSSHError.invalidRSAKey(reason: "public exponent out of range")
+        guard let lastE = e.last, lastE & 1 == 1 else {
+            throw NIOSSHError.invalidRSAKey(reason: "public exponent is even")
+        }
+        let exponentBits = RSAInteger.bitCount(e)
+        guard exponentBits >= 2 else {
+            throw NIOSSHError.invalidRSAKey(reason: "public exponent below 3")
+        }
+        guard exponentBits <= Self.maximumPublicExponentBits else {
+            throw NIOSSHError.invalidRSAKey(reason: "public exponent too large")
         }
     }
 }
@@ -154,13 +172,16 @@ public struct NIOSSHRSAPrivateKey: Sendable {
         let n = try sequence.readInteger()
         let e = try sequence.readInteger()
         // privateExponent, prime1, prime2, exponent1, exponent2, coefficient
+        var privateComponents: [[UInt8]] = []
         for _ in 0..<6 {
-            _ = try sequence.readInteger()
+            privateComponents.append(try sequence.readInteger())
         }
         guard sequence.isEmpty, outer.isEmpty else {
             throw NIOSSHError.invalidRSAKey(reason: "trailing bytes after RSAPrivateKey")
         }
-        try self.init(publicKey: NIOSSHRSAPublicKey(modulus: n, publicExponent: e), der: bytes)
+        let publicKey = try NIOSSHRSAPublicKey(modulus: n, publicExponent: e)
+        try Self.validate(privateComponents, of: publicKey)
+        try self.init(publicKey: publicKey, der: bytes)
     }
 
     /// Create a key from the components OpenSSH stores (n, e, d, iqmp, p, q), all big-endian unsigned magnitudes.
@@ -179,6 +200,7 @@ public struct NIOSSHRSAPrivateKey: Sendable {
         let p = RSAInteger.stripped(prime1)
         let q = RSAInteger.stripped(prime2)
         let iqmp = RSAInteger.stripped(coefficient)
+        try Self.validate([d, p, q, iqmp], of: publicKey)
         guard !d.isEmpty, !iqmp.isEmpty, let pLast = p.last, pLast & 1 == 1, let qLast = q.last, qLast & 1 == 1,
             RSAInteger.bitCount(p) > 1, RSAInteger.bitCount(q) > 1
         else {
@@ -217,6 +239,14 @@ public struct NIOSSHRSAPrivateKey: Sendable {
             throw NIOSSHError.rsaOperationFailed(operation: "generate key", code: RSASecKey.code(of: error))
         }
         try self.init(pkcs1DERRepresentation: RSASecKey(key: key).externalRepresentation())
+    }
+
+    /// Every private component is smaller than the modulus, so none can be longer than it: a byte-length
+    /// check, run before any arithmetic or Security framework import.
+    private static func validate(_ components: [[UInt8]], of publicKey: NIOSSHRSAPublicKey) throws {
+        guard components.allSatisfy({ $0.count <= publicKey.modulus.count }) else {
+            throw NIOSSHError.invalidRSAKey(reason: "private component longer than the modulus")
+        }
     }
 
     private init(publicKey: NIOSSHRSAPublicKey, der: [UInt8]) throws {

@@ -33,7 +33,7 @@ SwiftNIO SSH supports SSHv2 with the following feature set:
 - Direct and reverse TCP port forwarding
 - Modern cryptographic primitives only: Ed25519 and ECDSA over the major NIST curves (P256, P384, P521) for asymmetric cryptography, AES-GCM for symmetric cryptography, x25519 for key exchange
 - Password and public key user authentication
-- RSA keys of 2048 to 16384 bits with `rsa-sha2-256` and `rsa-sha2-512` signatures (RFC 8332), on the Security framework (`NIOSSHRSAPublicKey`, `NIOSSHRSAPrivateKey`, keys held in memory only). `ssh-rsa` (RSA over SHA-1) is never negotiated or verified, and a smaller RSA key is refused with `rsaKeySizeOutOfRange`. `Scripts/tests/rsa-security-framework-lint-test.sh` keeps the `_CryptoExtras` RSA API and every SHA-1 RSA road out of `Sources/`.
+- RSA keys of 2048 to 16384 bits with `rsa-sha2-256` and `rsa-sha2-512` signatures (RFC 8332), on the Security framework (`NIOSSHRSAPublicKey`, `NIOSSHRSAPrivateKey`, keys held in memory only). `ssh-rsa` (RSA over SHA-1) is never negotiated or verified, and a smaller RSA key is refused with `rsaKeySizeOutOfRange`. The public exponent must be odd, at least 3 and at most 33 bits (BoringSSL's bound, which caps the work a server-supplied key can cause), or the key is refused with `invalidRSAKey`; one validator in `NIOSSHRSAPublicKey` runs these checks on every road before the Security framework sees the key. `Scripts/tests/rsa-security-framework-lint-test.sh` keeps the `_CryptoExtras` RSA API and every SHA-1 RSA road out of `Sources/`.
 - `_CryptoExtras` (and so BoringSSL) still links for the AES-CTR and ChaCha20-Poly1305 transport ciphers only.
 - In this fork, Apple platforms only: RSA imports the Security framework.
 
