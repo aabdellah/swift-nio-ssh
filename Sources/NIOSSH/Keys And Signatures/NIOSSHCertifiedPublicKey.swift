@@ -13,12 +13,7 @@
 //===----------------------------------------------------------------------===//
 
 import Crypto
-import Dispatch
 import NIOCore
-
-#if canImport(CDispatch)
-import CDispatch
-#endif
 
 #if canImport(FoundationEssentials)
 import FoundationEssentials
@@ -317,12 +312,12 @@ extension NIOSSHCertifiedPublicKey {
             throw NIOSSHError.invalidCertificate(diagnostics: "Certificate is not valid for this principal")
         }
 
-        // This can only be negative if we're in a terribly misconfigured system, so we can safely just turn this directly
-        // into a UInt64.
-        let now = DispatchWallTime.now()
-        let validAfter = DispatchWallTime(secondsSinceEpoch: self.validAfter)
-        let validBefore = DispatchWallTime(secondsSinceEpoch: self.validBefore)
-        guard validAfter <= now, validBefore > now else {
+        // The window is compared as the wire carries it, unsigned 64-bit seconds, as OpenSSH's
+        // sshkey_cert_check_authority does. valid_before UInt64.max is ssh-keygen's "forever", and no
+        // value the peer sends may trap: a clock before the epoch reads as 0.
+        let seconds = Date().timeIntervalSince1970
+        let now: UInt64 = seconds > 0 ? UInt64(seconds) : 0
+        guard self.validAfter <= now, now < self.validBefore else {
             throw NIOSSHError.invalidCertificate(diagnostics: "Certificate is no longer valid")
         }
 
@@ -754,12 +749,5 @@ extension ByteBuffer {
         }
 
         return map
-    }
-}
-
-extension DispatchWallTime {
-    init(secondsSinceEpoch: UInt64) {
-        let t = timespec(tv_sec: time_t(secondsSinceEpoch), tv_nsec: 0)
-        self = DispatchWallTime(timespec: t)
     }
 }

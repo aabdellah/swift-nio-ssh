@@ -36,6 +36,7 @@ SwiftNIO SSH supports SSHv2 with the following feature set:
 - RSA keys of 2048 to 16384 bits with `rsa-sha2-256` and `rsa-sha2-512` signatures (RFC 8332), on the Security framework (`NIOSSHRSAPublicKey`, `NIOSSHRSAPrivateKey`, keys held in memory only). `ssh-rsa` (RSA over SHA-1) is never negotiated or verified, and a smaller RSA key is refused with `rsaKeySizeOutOfRange`. The public exponent must be odd, at least 3 and at most 33 bits (BoringSSL's bound, which caps the work a server-supplied key can cause), or the key is refused with `invalidRSAKey`; one validator in `NIOSSHRSAPublicKey` runs these checks on every road before the Security framework sees the key. `Scripts/tests/rsa-security-framework-lint-test.sh` keeps the `_CryptoExtras` RSA API and every SHA-1 RSA road out of `Sources/`.
 - `_CryptoExtras` (and so BoringSSL) still links for the AES-CTR and ChaCha20-Poly1305 transport ciphers only.
 - In this fork, Apple platforms only: RSA imports the Security framework.
+- In this fork, `NIOSSHCertifiedPublicKey.validate` compares the validity window in unsigned 64-bit seconds, as OpenSSH does, so a `forever` certificate (`valid_before` = `UInt64.max`, ssh-keygen's default) validates and no peer-chosen window value can trap.
 
 ## How do I use SwiftNIO SSH?
 
