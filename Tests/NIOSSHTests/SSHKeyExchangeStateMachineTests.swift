@@ -850,6 +850,202 @@ final class SSHKeyExchangeStateMachineTests: XCTestCase {
         }
     }
 
+    /// A client and a server state machine with the given protection schemes, and the server's KEXINIT.
+    /// `previousSessionIdentifier` makes it a rekey; `clientSendsFirst` false leaves the client idle, so the
+    /// server's KEXINIT starts the exchange.
+    private func makeNegotiationPair(
+        clientSchemes: [NIOSSHTransportProtection.Type] = [AES256GCMOpenSSHTransportProtection.self],
+        serverSchemes: [NIOSSHTransportProtection.Type] = [AES256GCMOpenSSHTransportProtection.self],
+        previousSessionIdentifier: ByteBuffer? = nil,
+        clientSendsFirst: Bool = true
+    ) -> (client: SSHKeyExchangeStateMachine, serverMessage: SSHMessage.KeyExchangeMessage) {
+        let allocator = ByteBufferAllocator()
+        let loop = EmbeddedEventLoop()
+        var client = SSHKeyExchangeStateMachine(
+            allocator: allocator,
+            loop: loop,
+            role: .client(
+                .init(userAuthDelegate: ExplodingAuthDelegate(), serverAuthDelegate: AcceptAllHostKeysDelegate())
+            ),
+            remoteVersion: Constants.version,
+            protectionSchemes: clientSchemes,
+            previousSessionIdentifier: previousSessionIdentifier
+        )
+        let server = SSHKeyExchangeStateMachine(
+            allocator: allocator,
+            loop: loop,
+            role: .server(.init(hostKeys: [.init(ed25519Key: .init())], userAuthDelegate: DenyAllServerAuthDelegate())),
+            remoteVersion: Constants.version,
+            protectionSchemes: serverSchemes,
+            previousSessionIdentifier: previousSessionIdentifier
+        )
+        if clientSendsFirst {
+            client.send(keyExchange: client.createKeyExchangeMessage())
+        }
+        return (client, server.createKeyExchangeMessage())
+    }
+
+    /// A server state machine that has sent its KEXINIT, and the client's KEXINIT.
+    private func makeServerNegotiationPair()
+        -> (server: SSHKeyExchangeStateMachine, clientMessage: SSHMessage.KeyExchangeMessage)
+    {
+        let allocator = ByteBufferAllocator()
+        let loop = EmbeddedEventLoop()
+        let client = SSHKeyExchangeStateMachine(
+            allocator: allocator,
+            loop: loop,
+            role: .client(
+                .init(userAuthDelegate: ExplodingAuthDelegate(), serverAuthDelegate: AcceptAllHostKeysDelegate())
+            ),
+            remoteVersion: Constants.version,
+            protectionSchemes: [AES256GCMOpenSSHTransportProtection.self],
+            previousSessionIdentifier: nil
+        )
+        var server = SSHKeyExchangeStateMachine(
+            allocator: allocator,
+            loop: loop,
+            role: .server(.init(hostKeys: [.init(ed25519Key: .init())], userAuthDelegate: DenyAllServerAuthDelegate())),
+            remoteVersion: Constants.version,
+            protectionSchemes: [AES256GCMOpenSSHTransportProtection.self],
+            previousSessionIdentifier: nil
+        )
+        server.send(keyExchange: server.createKeyExchangeMessage())
+        return (server, client.createKeyExchangeMessage())
+    }
+
+    /// The negotiation failure `message` causes in `client`, or nil with a recorded failure.
+    private func negotiationFailure(
+        _ client: inout SSHKeyExchangeStateMachine,
+        handling message: SSHMessage.KeyExchangeMessage,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) -> (error: NIOSSHError, failure: NIOSSHError.NegotiationFailure)? {
+        do {
+            _ = try client.handle(keyExchange: message)
+            XCTFail("negotiation succeeded", file: file, line: line)
+            return nil
+        } catch let error as NIOSSHError {
+            XCTAssertEqual(error.type, .keyExchangeNegotiationFailure, file: file, line: line)
+            guard let failure = error.negotiationFailure else {
+                XCTFail("no negotiation failure detail", file: file, line: line)
+                return nil
+            }
+            return (error, failure)
+        } catch {
+            XCTFail("unexpected error \(error)", file: file, line: line)
+            return nil
+        }
+    }
+
+    func testNoCommonKeyExchangeMethodNamesThePeersWholeOffer() throws {
+        var (client, serverMessage) = self.makeNegotiationPair()
+        serverMessage.keyExchangeAlgorithms = ["diffie-hellman-group1-sha1", "kex-strict-s-v00@openssh.com"]
+        let result = try XCTUnwrap(self.negotiationFailure(&client, handling: serverMessage))
+        XCTAssertEqual(result.failure.kind, .keyExchange)
+        XCTAssertEqual(result.failure.peerOffer, ["diffie-hellman-group1-sha1", "kex-strict-s-v00@openssh.com"])
+        XCTAssertFalse(result.failure.peerOfferTruncated)
+    }
+
+    func testNoCommonHostKeyAlgorithmNamesThePeersOffer() throws {
+        var (client, serverMessage) = self.makeNegotiationPair()
+        serverMessage.serverHostKeyAlgorithms = ["ssh-rsa", "ssh-dss"]
+        let result = try XCTUnwrap(self.negotiationFailure(&client, handling: serverMessage))
+        XCTAssertEqual(result.failure.kind, .hostKey)
+        XCTAssertEqual(result.failure.peerOffer, ["ssh-rsa", "ssh-dss"])
+    }
+
+    func testNoCommonCipherNamesThePeersOffer() throws {
+        var (client, serverMessage) = self.makeNegotiationPair(
+            serverSchemes: [AES128GCMOpenSSHTransportProtection.self]
+        )
+        let result = try XCTUnwrap(self.negotiationFailure(&client, handling: serverMessage))
+        XCTAssertEqual(result.failure.kind, .cipher)
+        XCTAssertEqual(result.failure.peerOffer, serverMessage.encryptionAlgorithmsClientToServer.map(String.init))
+    }
+
+    func testNoCommonMACNamesThePeersOffer() throws {
+        var (client, serverMessage) = self.makeNegotiationPair()
+        serverMessage.macAlgorithmsClientToServer = ["hmac-md5"]
+        serverMessage.macAlgorithmsServerToClient = ["hmac-md5"]
+        let result = try XCTUnwrap(self.negotiationFailure(&client, handling: serverMessage))
+        XCTAssertEqual(result.failure.kind, .mac)
+        XCTAssertEqual(result.failure.peerOffer, ["hmac-md5"])
+    }
+
+    func testNegotiationFailureOfferIsBoundedAndKeptOutOfTheDescription() throws {
+        var (client, serverMessage) = self.makeNegotiationPair()
+        let tooLong = Substring(String(repeating: "x", count: NIOSSHError.NegotiationFailure.maximumNameLength + 1))
+        let names = (0..<100).map { Substring("secret-kex-\($0)") }
+        serverMessage.keyExchangeAlgorithms = [tooLong] + names
+        let result = try XCTUnwrap(self.negotiationFailure(&client, handling: serverMessage))
+        XCTAssertEqual(result.failure.kind, .keyExchange)
+        XCTAssertEqual(result.failure.peerOffer.count, NIOSSHError.NegotiationFailure.maximumNames)
+        XCTAssertEqual(result.failure.peerOffer.first, "secret-kex-0")
+        XCTAssertFalse(result.failure.peerOffer.contains(String(tooLong)))
+        XCTAssertTrue(result.failure.peerOfferTruncated)
+        XCTAssertEqual(String(describing: result.error), "NIOSSHError.keyExchangeNegotiationFailure")
+    }
+
+    func testAsymmetricNegotiationCarriesNoOffer() throws {
+        // Each direction has a cipher in common, but not the same one. That is refused, and without detail:
+        // no list lacked a common name.
+        var (client, serverMessage) = self.makeNegotiationPair(
+            clientSchemes: [AES256GCMOpenSSHTransportProtection.self, AES128GCMOpenSSHTransportProtection.self]
+        )
+        serverMessage.encryptionAlgorithmsClientToServer = [Substring(AES128GCMOpenSSHTransportProtection.cipherName)]
+        serverMessage.encryptionAlgorithmsServerToClient = [Substring(AES256GCMOpenSSHTransportProtection.cipherName)]
+        XCTAssertThrowsError(try client.handle(keyExchange: serverMessage)) { error in
+            XCTAssertEqual((error as? NIOSSHError)?.type, .keyExchangeNegotiationFailure)
+            XCTAssertNil((error as? NIOSSHError)?.negotiationFailure)
+        }
+    }
+
+    func testServerNamesTheClientsHostKeyOffer() throws {
+        var (server, clientMessage) = self.makeServerNegotiationPair()
+        clientMessage.serverHostKeyAlgorithms = ["ssh-rsa"]
+        let result = try XCTUnwrap(self.negotiationFailure(&server, handling: clientMessage))
+        XCTAssertEqual(result.failure.kind, .hostKey)
+        XCTAssertEqual(result.failure.peerOffer, ["ssh-rsa"])
+    }
+
+    func testNoCommonMACServerToClientOnlyNamesThatOffer() throws {
+        var (client, serverMessage) = self.makeNegotiationPair()
+        serverMessage.macAlgorithmsServerToClient = ["hmac-md5"]
+        let result = try XCTUnwrap(self.negotiationFailure(&client, handling: serverMessage))
+        XCTAssertEqual(result.failure.kind, .mac)
+        XCTAssertEqual(result.failure.peerOffer, ["hmac-md5"])
+    }
+
+    func testEachRoleNamesTheDirectionItReceivesInFirst() throws {
+        // Client-to-server has no MAC in common, server-to-client no cipher. As in OpenSSH, a client names the
+        // server-to-client list and a server the client-to-server one.
+        var (client, serverMessage) = self.makeNegotiationPair()
+        serverMessage.macAlgorithmsClientToServer = ["hmac-md5"]
+        serverMessage.encryptionAlgorithmsServerToClient = ["3des-cbc"]
+        let fromClient = try XCTUnwrap(self.negotiationFailure(&client, handling: serverMessage))
+        XCTAssertEqual(fromClient.failure.kind, .cipher)
+        XCTAssertEqual(fromClient.failure.peerOffer, ["3des-cbc"])
+
+        var (server, clientMessage) = self.makeServerNegotiationPair()
+        clientMessage.macAlgorithmsClientToServer = ["hmac-md5"]
+        clientMessage.encryptionAlgorithmsServerToClient = ["3des-cbc"]
+        let fromServer = try XCTUnwrap(self.negotiationFailure(&server, handling: clientMessage))
+        XCTAssertEqual(fromServer.failure.kind, .mac)
+        XCTAssertEqual(fromServer.failure.peerOffer, ["hmac-md5"])
+    }
+
+    func testRekeyNamesTheListWithNothingInCommon() throws {
+        // A rekey the server starts reaches an idle client and is negotiated the same way.
+        var (client, serverMessage) = self.makeNegotiationPair(
+            previousSessionIdentifier: ByteBuffer(string: "previous session"),
+            clientSendsFirst: false
+        )
+        serverMessage.serverHostKeyAlgorithms = ["ssh-dss"]
+        let result = try XCTUnwrap(self.negotiationFailure(&client, handling: serverMessage))
+        XCTAssertEqual(result.failure.kind, .hostKey)
+        XCTAssertEqual(result.failure.peerOffer, ["ssh-dss"])
+    }
+
     func testWeNegotiateTheClientsFirstPreference() throws {
         // Happy path key exchange test, but where the client would prefer AES128 and the server would prefer AES256.
         // We expect AES128, but the negotiation should be smooth.

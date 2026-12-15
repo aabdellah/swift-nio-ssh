@@ -211,6 +211,14 @@ extension NIOSSHHandler: ChannelDuplexHandler {
         self.failPendingRekeyCompletions(ChannelError.eof)
         self.failBufferedOutboundChannelMessages(ChannelError.eof)
         self.multiplexer?.parentChannelInactive()
+        // Every request and queued channel creation settles before the next handler hears the connection
+        // ended, so none of their promises fails after it. `handlerRemoved` then finds nothing left.
+        self.dropAllPendingGlobalRequests(ChannelError.eof)
+        self.dropUnsatisfiedGlobalRequests(ChannelError.eof)
+        while let next = self.pendingChannelInitializations.popFirst() {
+            next.promise?.fail(ChannelError.eof)
+        }
+        context.fireChannelInactive()
     }
 
     public func channelRead(context: ChannelHandlerContext, data: NIOAny) {
