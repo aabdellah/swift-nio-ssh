@@ -13,6 +13,7 @@
 //===----------------------------------------------------------------------===//
 
 import Crypto
+import NIOConcurrencyHelpers
 import NIOCore
 import NIOEmbedded
 import XCTest
@@ -40,6 +41,24 @@ private final class InactiveCountingHandler: ChannelInboundHandler {
 
     func channelInactive(context: ChannelHandlerContext) {
         self.inactiveCount += 1
+        context.fireChannelInactive()
+    }
+}
+
+/// Records, in order, the error and inactive events that reach it and anything else the test notes, and passes
+/// each event on.
+private final class EventOrderHandler: ChannelInboundHandler {
+    typealias InboundIn = Any
+
+    let events = NIOLockedValueBox<[String]>([])
+
+    func errorCaught(context: ChannelHandlerContext, error: Error) {
+        self.events.withLockedValue { $0.append("error") }
+        context.fireErrorCaught(error)
+    }
+
+    func channelInactive(context: ChannelHandlerContext) {
+        self.events.withLockedValue { $0.append("inactive") }
         context.fireChannelInactive()
     }
 }
@@ -165,10 +184,11 @@ class SSHHandlerTests: XCTestCase {
             allocator: ByteBufferAllocator(),
             inboundChildChannelInitializer: nil
         )
+        let order = EventOrderHandler()
         let recorder = ErrorRecordingHandler()
         let counter = InactiveCountingHandler()
         let channel = EmbeddedChannel()
-        try channel.pipeline.syncOperations.addHandlers([handler, recorder, counter])
+        try channel.pipeline.syncOperations.addHandlers([handler, order, recorder, counter])
         _ = try channel.connect(to: .init(unixDomainSocketPath: "/foo"))
 
         // An SSH 1 peer is refused: the handler fails, the recorder closes the connection.
@@ -176,5 +196,33 @@ class SSHHandlerTests: XCTestCase {
         XCTAssertEqual(recorder.errors.count, 1)
         XCTAssertFalse(channel.isActive)
         XCTAssertEqual(counter.inactiveCount, 1)
+        // The cause reaches the handlers after this one before the connection's end does.
+        XCTAssertEqual(order.events.withLockedValue { $0 }, ["error", "inactive"])
+    }
+
+    func testPendingRequestsAndChannelCreationsFailBeforeTheNextHandlerSeesInactive() throws {
+        let handler = NIOSSHHandler(
+            role: .client(
+                .init(userAuthDelegate: InfinitePasswordDelegate(), serverAuthDelegate: AcceptAllHostKeysDelegate())
+            ),
+            allocator: ByteBufferAllocator(),
+            inboundChildChannelInitializer: nil
+        )
+        let order = EventOrderHandler()
+        let channel = EmbeddedChannel()
+        try channel.pipeline.syncOperations.addHandlers([handler, order])
+        _ = try channel.connect(to: .init(unixDomainSocketPath: "/foo"))
+
+        // Before the handshake both wait in the handler's queues.
+        let events = order.events
+        let request = channel.eventLoop.makePromise(of: GlobalRequest.TCPForwardingResponse?.self)
+        request.futureResult.whenFailure { _ in events.withLockedValue { $0.append("request failed") } }
+        handler.sendTCPForwardingRequest(.listen(host: "localhost", port: 0), promise: request)
+        let creation = channel.eventLoop.makePromise(of: Channel.self)
+        creation.futureResult.whenFailure { _ in events.withLockedValue { $0.append("creation failed") } }
+        handler.createChannel(creation, nil)
+
+        XCTAssertNoThrow(try channel.close().wait())
+        XCTAssertEqual(events.withLockedValue { $0 }, ["request failed", "creation failed", "inactive"])
     }
 }

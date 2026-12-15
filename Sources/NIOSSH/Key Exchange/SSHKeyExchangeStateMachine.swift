@@ -466,14 +466,33 @@ struct SSHKeyExchangeStateMachine {
             peerKeyExchangeOffer: message.keyExchangeAlgorithms,
             peerHostKeyAlgorithms: message.serverHostKeyAlgorithms
         )
-        let (clientEncryption, clientMAC) = try self.negotiatedTransportProtection(
-            peerEncryptionAlgorithms: message.encryptionAlgorithmsClientToServer,
-            peerMacAlgorithms: message.macAlgorithmsClientToServer
-        )
-        let (serverEncryption, serverMAC) = try self.negotiatedTransportProtection(
-            peerEncryptionAlgorithms: message.encryptionAlgorithmsServerToClient,
-            peerMacAlgorithms: message.macAlgorithmsServerToClient
-        )
+        // Each side checks the direction it receives in first, as OpenSSH does (kex.c, MODE_IN before MODE_OUT):
+        // a client checks server-to-client first, a server client-to-server. When both directions fail, the
+        // reported list is the one OpenSSH names.
+        let clientToServer: (encryption: Substring, mac: Substring)
+        let serverToClient: (encryption: Substring, mac: Substring)
+        switch self.role {
+        case .client:
+            serverToClient = try self.negotiatedTransportProtection(
+                peerEncryptionAlgorithms: message.encryptionAlgorithmsServerToClient,
+                peerMacAlgorithms: message.macAlgorithmsServerToClient
+            )
+            clientToServer = try self.negotiatedTransportProtection(
+                peerEncryptionAlgorithms: message.encryptionAlgorithmsClientToServer,
+                peerMacAlgorithms: message.macAlgorithmsClientToServer
+            )
+        case .server:
+            clientToServer = try self.negotiatedTransportProtection(
+                peerEncryptionAlgorithms: message.encryptionAlgorithmsClientToServer,
+                peerMacAlgorithms: message.macAlgorithmsClientToServer
+            )
+            serverToClient = try self.negotiatedTransportProtection(
+                peerEncryptionAlgorithms: message.encryptionAlgorithmsServerToClient,
+                peerMacAlgorithms: message.macAlgorithmsServerToClient
+            )
+        }
+        let (clientEncryption, clientMAC) = clientToServer
+        let (serverEncryption, serverMAC) = serverToClient
 
         // We only support symmetrical negotiation results.
         guard clientEncryption == serverEncryption, clientMAC == serverMAC else {
