@@ -88,20 +88,21 @@ class BackToBackEmbeddedChannel {
             globalRequestDelegate: harness.clientGlobalRequestDelegate
         )
         clientConfig.rekeyLimit = harness.clientRekeyLimit
+        clientConfig.preferredHostKeyAlgorithms = harness.clientPreferredHostKeyAlgorithms
+        var serverConfig = SSHServerConfiguration(
+            hostKeys: harness.serverHostKeys,
+            userAuthDelegate: harness.serverAuthDelegate,
+            globalRequestDelegate: harness.serverGlobalRequestDelegate,
+            banner: harness.serverAuthBanner
+        )
+        serverConfig.hostCertificates = harness.serverHostCertificates
         let clientHandler = NIOSSHHandler(
             role: .client(clientConfig),
             allocator: self.client.allocator,
             inboundChildChannelInitializer: nil
         )
         let serverHandler = NIOSSHHandler(
-            role: .server(
-                .init(
-                    hostKeys: harness.serverHostKeys,
-                    userAuthDelegate: harness.serverAuthDelegate,
-                    globalRequestDelegate: harness.serverGlobalRequestDelegate,
-                    banner: harness.serverAuthBanner
-                )
-            ),
+            role: .server(serverConfig),
             allocator: self.server.allocator
         ) { channel, _ in
             self.activeServerChannels.append(channel)
@@ -151,6 +152,10 @@ struct TestHarness {
     var serverGlobalRequestDelegate: GlobalRequestDelegate?
 
     var serverHostKeys: [NIOSSHPrivateKey] = [.init(ed25519Key: .init())]
+
+    var serverHostCertificates: [NIOSSHCertifiedPublicKey] = []
+
+    var clientPreferredHostKeyAlgorithms: [Substring]?
 
     var serverAuthBanner: SSHServerConfiguration.UserAuthBanner?
 
@@ -1053,6 +1058,89 @@ class EndToEndTests: XCTestCase {
         self.channel.clientSSHHandler?.createChannel(nil, nil)
         XCTAssertNoThrow(try self.channel.interactInMemory())
         XCTAssertEqual(self.channel.activeServerChannels.count, 1)
+    }
+
+    final class RecordingHostKeyDelegate: NIOSSHClientServerAuthenticationDelegate {
+        var hostKeys: [NIOSSHPublicKey] = []
+
+        func validateHostKey(hostKey: NIOSSHPublicKey, validationCompletePromise: EventLoopPromise<Void>) {
+            self.hostKeys.append(hostKey)
+            validationCompletePromise.succeed(())
+        }
+    }
+
+    func testServerPresentsItsHostCertificateToAClientThatPrefersIt() throws {
+        // A server holding both a plain key and a certificate for it, as in a CA-trusting OpenSSH setup:
+        // a client listing the certificate name first gets the certificate, signed by the plain key.
+        let hostKey = NIOSSHPrivateKey(ed25519Key: .init())
+        let cert = try makeTestHostCertificate(
+            hostKey: hostKey,
+            ca: Curve25519.Signing.PrivateKey(),
+            principals: ["host.example"]
+        )
+        let recorder = RecordingHostKeyDelegate()
+        var harness = TestHarness()
+        harness.serverHostKeys = [hostKey]
+        harness.serverHostCertificates = [cert]
+        harness.clientPreferredHostKeyAlgorithms = ["ssh-ed25519-cert-v01@openssh.com", "ssh-ed25519"]
+        harness.clientServerAuthDelegate = recorder
+
+        XCTAssertNoThrow(try self.channel.configureWithHarness(harness))
+        XCTAssertNoThrow(try self.channel.activate())
+        XCTAssertNoThrow(try self.channel.interactInMemory())
+
+        XCTAssertEqual(recorder.hostKeys.count, 1)
+        XCTAssertEqual(recorder.hostKeys.first.flatMap { NIOSSHCertifiedPublicKey($0) }, cert)
+        self.channel.clientSSHHandler?.createChannel(nil, nil)
+        XCTAssertNoThrow(try self.channel.interactInMemory())
+        XCTAssertEqual(self.channel.activeServerChannels.count, 1)
+    }
+
+    func testServerWithAHostCertificatePresentsThePlainKeyToAPlainClient() throws {
+        let hostKey = NIOSSHPrivateKey(ed25519Key: .init())
+        let cert = try makeTestHostCertificate(
+            hostKey: hostKey,
+            ca: Curve25519.Signing.PrivateKey(),
+            principals: ["host.example"]
+        )
+        let recorder = RecordingHostKeyDelegate()
+        var harness = TestHarness()
+        harness.serverHostKeys = [hostKey]
+        harness.serverHostCertificates = [cert]
+        harness.clientServerAuthDelegate = recorder
+
+        XCTAssertNoThrow(try self.channel.configureWithHarness(harness))
+        XCTAssertNoThrow(try self.channel.activate())
+        XCTAssertNoThrow(try self.channel.interactInMemory())
+
+        XCTAssertEqual(recorder.hostKeys, [hostKey.publicKey])
+    }
+
+    func testHostCertificateWhoseCASignatureFailsEndsTheKeyExchange() throws {
+        // As OpenSSH: the certificate fails to parse, the key exchange ends, and the host-key delegate is
+        // never asked, so nothing can fall back to the plain key inside.
+        let hostKey = NIOSSHPrivateKey(ed25519Key: .init())
+        let cert = try makeTestHostCertificate(
+            hostKey: hostKey,
+            ca: Curve25519.Signing.PrivateKey(),
+            principals: ["host.example"],
+            signedBy: Curve25519.Signing.PrivateKey()
+        )
+        let recorder = RecordingHostKeyDelegate()
+        let errorCatcher = ErrorLoggingHandler()
+        var harness = TestHarness()
+        harness.serverHostKeys = [hostKey]
+        harness.serverHostCertificates = [cert]
+        harness.clientPreferredHostKeyAlgorithms = ["ssh-ed25519-cert-v01@openssh.com", "ssh-ed25519"]
+        harness.clientServerAuthDelegate = recorder
+
+        XCTAssertNoThrow(try self.channel.configureWithHarness(harness))
+        XCTAssertNoThrow(try self.channel.client.pipeline.syncOperations.addHandler(errorCatcher))
+        XCTAssertNoThrow(try self.channel.activate())
+        XCTAssertThrowsError(try self.channel.interactInMemory()) { error in
+            XCTAssertEqual((error as? NIOSSHError)?.type, .invalidCertificate)
+        }
+        XCTAssertEqual(recorder.hostKeys.count, 0)
     }
 
     func testHostKeyRejection() throws {

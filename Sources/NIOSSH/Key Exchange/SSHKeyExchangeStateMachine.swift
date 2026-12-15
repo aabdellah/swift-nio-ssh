@@ -300,9 +300,11 @@ struct SSHKeyExchangeStateMachine {
             case .client:
                 throw SSHKeyExchangeError.unexpectedMessage
             case .server(let configuration):
+                let (hostKey, hostCertificate) = negotiated.negotiatedHostKey(configuration)
                 let (result, reply) = try exchanger.completeKeyExchangeServerSide(
                     clientKeyExchangeMessage: message,
-                    serverHostKey: negotiated.negotiatedHostKey(configuration.hostKeys),
+                    serverHostKey: hostKey,
+                    serverHostCertificate: hostCertificate,
                     initialExchangeBytes: &self.initialExchangeBytes,
                     allocator: self.allocator,
                     expectedKeySizes: negotiated.negotiatedProtection.keySizes
@@ -694,12 +696,20 @@ struct SSHKeyExchangeStateMachine {
             // library verifies. A name it cannot verify (`ssh-rsa`, RSA over SHA-1) is never advertised; a
             // list left empty by that advertises nothing, so negotiation fails with
             // `keyExchangeNegotiationFailure` instead of widening to the built-in list.
+            // Host certificate names are offered only when listed: the caller knows whether a certificate
+            // authority it trusts covers this host, as OpenSSH's order_hostkeyalgs does.
             if let preferred = configuration.preferredHostKeyAlgorithms, !preferred.isEmpty {
-                return preferred.filter { Self.supportedServerHostKeyAlgorithms.contains($0) }
+                return preferred.filter {
+                    Self.supportedServerHostKeyAlgorithms.contains($0)
+                        || Self.supportedHostCertificateAlgorithms.contains($0)
+                }
             }
             return Self.supportedServerHostKeyAlgorithms
         case .server(let configuration):
-            return configuration.hostKeys.flatMap { $0.hostKeyAlgorithms }
+            return configuration.hostKeys.flatMap { key in
+                configuration.hostCertificates.compactMap { $0.key == key.publicKey ? $0.hostKeyAlgorithm : nil }
+                    + key.hostKeyAlgorithms
+            }
         }
     }
 
@@ -770,6 +780,14 @@ extension SSHKeyExchangeStateMachine {
         "rsa-sha2-512", "rsa-sha2-256",
     ]
 
+    /// The host certificate algorithms a client may list in `SSHClientConfiguration.preferredHostKeyAlgorithms`.
+    /// None is offered by default. RSA certificates are absent: their wire blob name,
+    /// `ssh-rsa-cert-v01@openssh.com`, is not read by this library.
+    static let supportedHostCertificateAlgorithms: [Substring] = [
+        "ssh-ed25519-cert-v01@openssh.com", "ecdsa-sha2-nistp256-cert-v01@openssh.com",
+        "ecdsa-sha2-nistp384-cert-v01@openssh.com", "ecdsa-sha2-nistp521-cert-v01@openssh.com",
+    ]
+
     /// Strict KEX extension names (Terrapin CVE-2023-48795 mitigation).
     static let strictKexClientExtension: Substring = "kex-strict-c-v00@openssh.com"
     static let strictKexServerExtension: Substring = "kex-strict-s-v00@openssh.com"
@@ -785,10 +803,20 @@ extension SSHKeyExchangeStateMachine {
 
         var negotiatedCompression: NIOSSHCompressionAlgorithm
 
-        func negotiatedHostKey(_ keys: [NIOSSHPrivateKey]) -> NIOSSHPrivateKey {
+        /// The key that signs the exchange and, when a certificate name was negotiated, the certificate presented
+        /// in its place.
+        func negotiatedHostKey(
+            _ configuration: SSHServerConfiguration
+        ) -> (key: NIOSSHPrivateKey, certificate: NIOSSHCertifiedPublicKey?) {
+            if let certificate = configuration.hostCertificates.first(where: { certificate in
+                certificate.hostKeyAlgorithm == self.negotiatedHostKeyAlgorithm
+                    && configuration.hostKeys.contains { $0.publicKey == certificate.key }
+            }) {
+                return (configuration.hostKeys.first { $0.publicKey == certificate.key }!, certificate)
+            }
             // This force-unwrap is safe: to fail to obtain it is a programming error, as we must have negotiated
             // the host key algorithm.
-            keys.first { $0.hostKeyAlgorithms.contains(self.negotiatedHostKeyAlgorithm) }!
+            return (configuration.hostKeys.first { $0.hostKeyAlgorithms.contains(self.negotiatedHostKeyAlgorithm) }!, nil)
         }
     }
 

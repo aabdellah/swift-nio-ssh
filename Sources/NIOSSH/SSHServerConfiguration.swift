@@ -23,6 +23,12 @@ public struct SSHServerConfiguration {
     /// The host keys for this server.
     public var hostKeys: [NIOSSHPrivateKey]
 
+    /// Certificates for keys in `hostKeys` (OpenSSH's `HostCertificate`). A certificate is offered under its
+    /// certificate algorithm name, ahead of the plain name of the key it certifies, and is presented when the
+    /// client negotiates that name; the paired key in `hostKeys` signs the exchange. A certificate whose key is
+    /// not in `hostKeys`, or whose key is RSA, is never offered.
+    public var hostCertificates: [NIOSSHCertifiedPublicKey] = []
+
     /// The ssh banner to display to clients upon authentication
     public var banner: UserAuthBanner?
 

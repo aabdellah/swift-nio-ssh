@@ -675,8 +675,83 @@ final class CertifiedKeyTests: XCTestCase {
         }
     }
 
+    /// Flips one byte of an OpenSSH public key line's blob, at `offsetFromEnd` bytes before its end
+    /// or at the first byte of `marker`.
+    private func tampered(_ line: String, offsetFromEnd: Int? = nil, marker: String? = nil) throws -> String {
+        let fields = line.split(separator: " ")
+        var blob = try XCTUnwrap(Data(base64Encoded: String(fields[1])))
+        let index: Int
+        if let offsetFromEnd {
+            index = blob.count - offsetFromEnd
+        } else {
+            let range = try XCTUnwrap(blob.range(of: Data(try XCTUnwrap(marker).utf8)))
+            index = range.lowerBound
+        }
+        blob[index] ^= 0x01
+        return "\(fields[0]) \(blob.base64EncodedString())"
+    }
+
+    func testParsingRefusesACertificateWhoseCASignatureFails() throws {
+        // OpenSSH's cert_parse verifies the CA signature while it reads the certificate, so a certificate
+        // whose signature does not verify never becomes a key: the key exchange that carries it fails.
+        XCTAssertNoThrow(try NIOSSHPublicKey(openSSHPublicKey: Fixtures.ed25519HostForever))
+        XCTAssertNoThrow(try NIOSSHPublicKey(openSSHPublicKey: Fixtures.p384Host))
+
+        let badSignature = try self.tampered(Fixtures.ed25519HostForever, offsetFromEnd: 1)
+        XCTAssertThrowsError(try NIOSSHPublicKey(openSSHPublicKey: badSignature)) { error in
+            XCTAssertEqual((error as? NIOSSHError)?.type, .invalidCertificate)
+        }
+        let badSignedField = try self.tampered(Fixtures.ed25519HostForever, marker: "forever")
+        XCTAssertThrowsError(try NIOSSHPublicKey(openSSHPublicKey: badSignedField)) { error in
+            XCTAssertEqual((error as? NIOSSHError)?.type, .invalidCertificate)
+        }
+        let badP384Signature = try self.tampered(Fixtures.p384Host, offsetFromEnd: 2)
+        XCTAssertThrowsError(try NIOSSHPublicKey(openSSHPublicKey: badP384Signature)) { error in
+            XCTAssertEqual((error as? NIOSSHError)?.type, .invalidCertificate)
+        }
+    }
+
+    func testParsingVerifiesTheSignatureOverTheBytesAsSent() throws {
+        // A certificate signed over critical options in the order the CA wrote them still verifies after a
+        // round trip through the wire codec.
+        let ca = Curve25519.Signing.PrivateKey()
+        let cert = try makeTestHostCertificate(hostKey: NIOSSHPrivateKey(ed25519Key: .init()), ca: ca, principals: ["host.example"])
+        var buffer = ByteBufferAllocator().buffer(capacity: 1024)
+        buffer.writeSSHHostKey(NIOSSHPublicKey(cert))
+        let parsed = try XCTUnwrap(try buffer.readSSHHostKey())
+        XCTAssertEqual(NIOSSHCertifiedPublicKey(parsed), cert)
+    }
+
     func testNonCertifiedKeysDontAllowConstruction() throws {
         let caKey = try NIOSSHPublicKey(openSSHPublicKey: Fixtures.caPublicKey)
         XCTAssertNil(NIOSSHCertifiedPublicKey(caKey))
     }
+}
+
+/// A host certificate for `hostKey`, valid forever, signed by `ca` over its signable bytes. Pass a
+/// `signedBy` key other than `ca` to get a certificate whose CA signature does not verify.
+func makeTestHostCertificate(
+    hostKey: NIOSSHPrivateKey,
+    ca: Curve25519.Signing.PrivateKey,
+    principals: [String],
+    signedBy signer: Curve25519.Signing.PrivateKey? = nil
+) throws -> NIOSSHCertifiedPublicKey {
+    let caKey = NIOSSHPrivateKey(ed25519Key: ca)
+    var cert = try NIOSSHCertifiedPublicKey(
+        nonce: ByteBuffer(bytes: Array(repeating: 7, count: 32)),
+        serial: 1,
+        type: .host,
+        key: hostKey.publicKey,
+        keyID: "test-host",
+        validPrincipals: principals,
+        validAfter: 0,
+        validBefore: .max,
+        criticalOptions: [:],
+        extensions: [:],
+        signatureKey: caKey.publicKey,
+        signature: try caKey.sign(digest: SHA256.hash(data: [0]))
+    )
+    let signature = try (signer ?? ca).signature(for: cert.signableBytes.readableBytesView)
+    cert.signature = NIOSSHSignature(backingSignature: .ed25519(.data(signature)))
+    return cert
 }

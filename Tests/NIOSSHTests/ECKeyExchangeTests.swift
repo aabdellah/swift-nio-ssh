@@ -40,6 +40,45 @@ final class KeyExchangeTests: XCTestCase {
         XCTAssertNotEqual(first.keys.outboundMACKey, second.keys.inboundMACKey)
     }
 
+    func testServerSideKeyExchangePresentsAHostCertificate() throws {
+        // The reply carries the certificate as the host key and the exchange hash covers it; the plain
+        // key signs. Both kex families take the same road.
+        let hostKey = NIOSSHPrivateKey(ed25519Key: .init())
+        let cert = try makeTestHostCertificate(
+            hostKey: hostKey,
+            ca: Curve25519.Signing.PrivateKey(),
+            principals: ["host.example"]
+        )
+        var server = EllipticCurveKeyExchange<Curve25519.KeyAgreement.PrivateKey>(
+            ourRole: .server([hostKey]),
+            previousSessionIdentifier: nil
+        )
+        var client = EllipticCurveKeyExchange<Curve25519.KeyAgreement.PrivateKey>(
+            ourRole: .client,
+            previousSessionIdentifier: nil
+        )
+        var initialExchangeBytes = ByteBufferAllocator().buffer(capacity: 1024)
+        let clientMessage = client.initiateKeyExchangeClientSide(allocator: ByteBufferAllocator())
+        let (serverKeys, serverResponse) = try server.completeKeyExchangeServerSide(
+            clientKeyExchangeMessage: clientMessage,
+            serverHostKey: hostKey,
+            serverHostCertificate: cert,
+            initialExchangeBytes: &initialExchangeBytes,
+            allocator: ByteBufferAllocator(),
+            expectedKeySizes: AES128GCMOpenSSHTransportProtection.keySizes
+        )
+        XCTAssertEqual(NIOSSHCertifiedPublicKey(serverResponse.hostKey), cert)
+
+        initialExchangeBytes.clear()
+        let clientKeys = try client.receiveServerKeyExchangePayload(
+            serverKeyExchangeMessage: serverResponse,
+            initialExchangeBytes: &initialExchangeBytes,
+            allocator: ByteBufferAllocator(),
+            expectedKeySizes: AES128GCMOpenSSHTransportProtection.keySizes
+        )
+        self.keyExchangeAgreed(serverKeys, clientKeys)
+    }
+
     func testBasicSuccessfulKeyExchangeNoPreviousSessionCurve25519() throws {
         try self.basicSuccessfulKeyExchangeNoPreviousSession(Curve25519.KeyAgreement.PrivateKey.self)
     }

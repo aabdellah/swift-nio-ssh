@@ -29,9 +29,12 @@ protocol EllipticCurveKeyExchangeProtocol: _NIOSSHSendableMetatype {
 
     func initiateKeyExchangeClientSide(allocator: ByteBufferAllocator) -> SSHMessage.KeyExchangeECDHInitMessage
 
+    /// `serverHostCertificate`, when present, certifies `serverHostKey`: it is the host key the reply carries and
+    /// the exchange hash covers, while `serverHostKey` signs.
     mutating func completeKeyExchangeServerSide(
         clientKeyExchangeMessage message: SSHMessage.KeyExchangeECDHInitMessage,
         serverHostKey: NIOSSHPrivateKey,
+        serverHostCertificate: NIOSSHCertifiedPublicKey?,
         initialExchangeBytes: inout ByteBuffer,
         allocator: ByteBufferAllocator,
         expectedKeySizes: ExpectedKeySizes
@@ -45,6 +48,26 @@ protocol EllipticCurveKeyExchangeProtocol: _NIOSSHSendableMetatype {
     ) throws -> KeyExchangeResult
 
     static var keyExchangeAlgorithmNames: [Substring] { get }
+}
+
+extension EllipticCurveKeyExchangeProtocol {
+    /// The server side of the exchange presenting the plain host key.
+    mutating func completeKeyExchangeServerSide(
+        clientKeyExchangeMessage message: SSHMessage.KeyExchangeECDHInitMessage,
+        serverHostKey: NIOSSHPrivateKey,
+        initialExchangeBytes: inout ByteBuffer,
+        allocator: ByteBufferAllocator,
+        expectedKeySizes: ExpectedKeySizes
+    ) throws -> (KeyExchangeResult, SSHMessage.KeyExchangeECDHReplyMessage) {
+        try self.completeKeyExchangeServerSide(
+            clientKeyExchangeMessage: message,
+            serverHostKey: serverHostKey,
+            serverHostCertificate: nil,
+            initialExchangeBytes: &initialExchangeBytes,
+            allocator: allocator,
+            expectedKeySizes: expectedKeySizes
+        )
+    }
 }
 
 struct EllipticCurveKeyExchange<PrivateKey: ECDHCompatiblePrivateKey>: EllipticCurveKeyExchangeProtocol {
@@ -84,23 +107,26 @@ extension EllipticCurveKeyExchange {
     /// - parameters:
     ///     - message: The received client key exchange message.
     ///     - serverHostKey: The host key belonging to this server.
+    ///     - serverHostCertificate: A certificate for `serverHostKey` to present in its place, if negotiated.
     ///     - initialExchangeBytes: The initial bytes of the exchange, suitable for writing into the exchange hash.
     ///     - allocator: A `ByteBufferAllocator` suitable for this connection.
     ///     - expectedKeySizes: The sizes of the keys we need to generate.
     mutating func completeKeyExchangeServerSide(
         clientKeyExchangeMessage message: SSHMessage.KeyExchangeECDHInitMessage,
         serverHostKey: NIOSSHPrivateKey,
+        serverHostCertificate: NIOSSHCertifiedPublicKey?,
         initialExchangeBytes: inout ByteBuffer,
         allocator: ByteBufferAllocator,
         expectedKeySizes: ExpectedKeySizes
     ) throws -> (KeyExchangeResult, SSHMessage.KeyExchangeECDHReplyMessage) {
         precondition(self.ourRole.isServer, "Only servers may receive a client key exchange packet!")
+        let presentedHostKey = serverHostCertificate.map(NIOSSHPublicKey.init) ?? serverHostKey.publicKey
 
         // With that, we have enough to finalize the key exchange.
         let kexResult = try self.finalizeKeyExchange(
             theirKeyBytes: message.publicKey,
             initialExchangeBytes: &initialExchangeBytes,
-            serverHostKey: serverHostKey.publicKey,
+            serverHostKey: presentedHostKey,
             allocator: allocator,
             expectedKeySizes: expectedKeySizes
         )
@@ -115,7 +141,7 @@ extension EllipticCurveKeyExchange {
 
         // Now we have all we need.
         let responseMessage = SSHMessage.KeyExchangeECDHReplyMessage(
-            hostKey: serverHostKey.publicKey,
+            hostKey: presentedHostKey,
             publicKey: publicKeyBytes,
             signature: exchangeHashSignature
         )

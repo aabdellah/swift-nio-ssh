@@ -367,6 +367,18 @@ extension NIOSSHCertifiedPublicKey {
         }
     }
 
+    /// The host-key algorithm name this certificate is offered under in a key exchange, or nil for an RSA
+    /// certificate: its blob is named `ssh-rsa-cert-v01@openssh.com` on the wire, which this library does not
+    /// read, so RSA host certificates are not negotiated.
+    internal var hostKeyAlgorithm: Substring? {
+        switch self.key.backingKey {
+        case .ed25519, .ecdsaP256, .ecdsaP384, .ecdsaP521:
+            return Substring(String(decoding: self.keyPrefix, as: UTF8.self))
+        case .rsaSHA256, .rsaSHA512, .certified:
+            return nil
+        }
+    }
+
     internal func isValidSignature<DigestBytes: Digest>(_ signature: NIOSSHSignature, for digest: DigestBytes) -> Bool {
         self.key.isValidSignature(signature, for: digest)
     }
@@ -635,6 +647,8 @@ extension ByteBuffer {
     ) throws -> NIOSSHCertifiedPublicKey? where Bytes.Element == UInt8 {
         try self.rewindOnNilOrError { `self` in
             let innerKeyPrefix = try NIOSSHCertifiedPublicKey.baseKeyPrefixForKeyPrefix(keyPrefix)
+            var signedBytes = self
+            let signedStart = self.readerIndex
 
             guard
                 let nonce = self.readSSHString(),
@@ -648,9 +662,12 @@ extension ByteBuffer {
                 var rawCriticalOptions = self.readSSHString(),
                 var rawExtensions = self.readSSHString(),
                 let _ = self.readSSHString(),  // reserved
-                var rawSignatureKey = self.readSSHString(),
-                var rawSignature = self.readSSHString()
+                var rawSignatureKey = self.readSSHString()
             else {
+                return nil
+            }
+            let signedEnd = self.readerIndex
+            guard var rawSignature = self.readSSHString() else {
                 return nil
             }
 
@@ -662,6 +679,18 @@ extension ByteBuffer {
                 let signature = try rawSignature.readSSHSignature()
             else {
                 throw NIOSSHError.invalidSSHMessage(reason: "invalid encoding of certified key")
+            }
+
+            // As OpenSSH's cert_parse: the CA signature is verified while the certificate is read, over the bytes
+            // as sent, so a certificate whose signature fails never becomes a key.
+            var signed = ByteBufferAllocator().buffer(capacity: signedEnd - signedStart + 64)
+            signed.writeSSHString(keyPrefix)
+            guard let signedSlice = signedBytes.readSlice(length: signedEnd - signedStart) else {
+                return nil
+            }
+            signed.writeImmutableBuffer(signedSlice)
+            guard signatureKey.isValidSignature(signature, for: signed) else {
+                throw NIOSSHError.invalidCertificate(diagnostics: "incorrect signature")
             }
 
             return try NIOSSHCertifiedPublicKey(

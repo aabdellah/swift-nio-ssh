@@ -37,6 +37,7 @@ SwiftNIO SSH supports SSHv2 with the following feature set:
 - `_CryptoExtras` (and so BoringSSL) still links for the AES-CTR and ChaCha20-Poly1305 transport ciphers only.
 - In this fork, Apple platforms only: RSA imports the Security framework.
 - In this fork, `NIOSSHCertifiedPublicKey.validate` compares the validity window in unsigned 64-bit seconds, as OpenSSH does, so a `forever` certificate (`valid_before` = `UInt64.max`, ssh-keygen's default) validates and no peer-chosen window value can trap.
+- In this fork, host certificates work in the key exchange. A client offers the Ed25519 and ECDSA certificate names (`SSHKeyExchangeStateMachine.supportedHostCertificateAlgorithms`) only when it lists them in `preferredHostKeyAlgorithms`. A server presents `SSHServerConfiguration.hostCertificates` and signs with the paired key. As in OpenSSH, a certificate's CA signature is checked while it is parsed, so a bad signature ends the key exchange. RSA host certificates are not supported: their wire name, `ssh-rsa-cert-v01@openssh.com`, is not read.
 
 ## How do I use SwiftNIO SSH?
 

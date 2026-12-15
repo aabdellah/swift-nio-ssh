@@ -725,6 +725,98 @@ final class SSHKeyExchangeStateMachineTests: XCTestCase {
         XCTAssertLessThan(lastEcdsa, i512!)
     }
 
+    private func offeredHostKeyAlgorithms(
+        client preferred: [Substring]?
+    ) -> [Substring] {
+        var configuration = SSHClientConfiguration(
+            userAuthDelegate: ExplodingAuthDelegate(),
+            serverAuthDelegate: AcceptAllHostKeysDelegate()
+        )
+        configuration.preferredHostKeyAlgorithms = preferred
+        let client = SSHKeyExchangeStateMachine(
+            allocator: ByteBufferAllocator(),
+            loop: EmbeddedEventLoop(),
+            role: .client(configuration),
+            remoteVersion: Constants.version,
+            protectionSchemes: [AES256GCMOpenSSHTransportProtection.self],
+            previousSessionIdentifier: nil
+        )
+        return client.createKeyExchangeMessage().serverHostKeyAlgorithms
+    }
+
+    private func advertisedHostKeyAlgorithms(
+        hostKeys: [NIOSSHPrivateKey],
+        hostCertificates: [NIOSSHCertifiedPublicKey]
+    ) -> [Substring] {
+        var configuration = SSHServerConfiguration(hostKeys: hostKeys, userAuthDelegate: DenyAllServerAuthDelegate())
+        configuration.hostCertificates = hostCertificates
+        let server = SSHKeyExchangeStateMachine(
+            allocator: ByteBufferAllocator(),
+            loop: EmbeddedEventLoop(),
+            role: .server(configuration),
+            remoteVersion: Constants.version,
+            protectionSchemes: [AES256GCMOpenSSHTransportProtection.self],
+            previousSessionIdentifier: nil
+        )
+        return server.createKeyExchangeMessage().serverHostKeyAlgorithms
+    }
+
+    func testDefaultClientOffersNoHostCertificateAlgorithms() {
+        // The built-in list stays plain: a caller that trusts a certificate authority lists the certificate
+        // names itself, first, as OpenSSH's order_hostkeyalgs does.
+        let offered = self.offeredHostKeyAlgorithms(client: nil)
+        XCTAssertEqual(offered, SSHKeyExchangeStateMachine.supportedServerHostKeyAlgorithms)
+        XCTAssertFalse(offered.contains { $0.hasSuffix("-cert-v01@openssh.com") })
+    }
+
+    func testClientOffersPreferredHostCertificateAlgorithmsInOrder() {
+        let preferred: [Substring] = [
+            "ssh-ed25519-cert-v01@openssh.com", "ecdsa-sha2-nistp256-cert-v01@openssh.com",
+            "ecdsa-sha2-nistp384-cert-v01@openssh.com", "ecdsa-sha2-nistp521-cert-v01@openssh.com",
+            "ssh-ed25519", "ecdsa-sha2-nistp256",
+        ]
+        XCTAssertEqual(self.offeredHostKeyAlgorithms(client: preferred), preferred)
+        XCTAssertEqual(
+            SSHKeyExchangeStateMachine.supportedHostCertificateAlgorithms,
+            [
+                "ssh-ed25519-cert-v01@openssh.com", "ecdsa-sha2-nistp256-cert-v01@openssh.com",
+                "ecdsa-sha2-nistp384-cert-v01@openssh.com", "ecdsa-sha2-nistp521-cert-v01@openssh.com",
+            ]
+        )
+    }
+
+    func testClientNeverOffersRSAHostCertificateAlgorithms() {
+        // An RSA host certificate's blob is named ssh-rsa-cert-v01@openssh.com on the wire, which this
+        // library does not read, so no RSA certificate name is offered (a known gap).
+        let preferred: [Substring] = [
+            "rsa-sha2-512-cert-v01@openssh.com", "rsa-sha2-256-cert-v01@openssh.com",
+            "ssh-rsa-cert-v01@openssh.com", "sk-ssh-ed25519-cert-v01@openssh.com", "rsa-sha2-512",
+        ]
+        XCTAssertEqual(self.offeredHostKeyAlgorithms(client: preferred), ["rsa-sha2-512"])
+    }
+
+    func testServerAdvertisesTheCertificateAlgorithmOfAPairedHostKey() throws {
+        let hostKey = NIOSSHPrivateKey(ed25519Key: .init())
+        let otherKey = NIOSSHPrivateKey(p256Key: .init())
+        let ca = Curve25519.Signing.PrivateKey()
+        let paired = try makeTestHostCertificate(hostKey: hostKey, ca: ca, principals: ["host.example"])
+        let unpaired = try makeTestHostCertificate(
+            hostKey: NIOSSHPrivateKey(ed25519Key: .init()),
+            ca: ca,
+            principals: ["host.example"]
+        )
+
+        XCTAssertEqual(
+            self.advertisedHostKeyAlgorithms(hostKeys: [hostKey, otherKey], hostCertificates: [paired]),
+            ["ssh-ed25519-cert-v01@openssh.com", "ssh-ed25519", "ecdsa-sha2-nistp256"]
+        )
+        // A certificate for a key the server does not hold is never advertised.
+        XCTAssertEqual(
+            self.advertisedHostKeyAlgorithms(hostKeys: [hostKey], hostCertificates: [unpaired]),
+            ["ssh-ed25519"]
+        )
+    }
+
     private func straightforwardCustomHostKeyHandshake(hostKey: NIOSSHPrivateKey) throws {
         // This test runs a full key exchange but the server races its newKeys message right behind the ecdh reply.
         let allocator = ByteBufferAllocator()

@@ -77,11 +77,13 @@ extension MLKEM768X25519KeyExchange {
     mutating func completeKeyExchangeServerSide(
         clientKeyExchangeMessage message: SSHMessage.KeyExchangeECDHInitMessage,
         serverHostKey: NIOSSHPrivateKey,
+        serverHostCertificate: NIOSSHCertifiedPublicKey?,
         initialExchangeBytes: inout ByteBuffer,
         allocator: ByteBufferAllocator,
         expectedKeySizes: ExpectedKeySizes
     ) throws -> (KeyExchangeResult, SSHMessage.KeyExchangeECDHReplyMessage) {
         precondition(self.ourRole.isServer, "Only servers may receive a client key exchange packet!")
+        let presentedHostKey = serverHostCertificate.map(NIOSSHPublicKey.init) ?? serverHostKey.publicKey
 
         // Parse C_INIT = ek(1184) ‖ x25519_client(32).
         var cInit = message.publicKey
@@ -109,7 +111,7 @@ extension MLKEM768X25519KeyExchange {
         let (exchangeHash, sessionID, keys) = self.finalize(
             cInit: ekBytes + clientX25519Bytes,
             sReply: ciphertext + serverX25519Bytes,
-            serverHostKey: serverHostKey.publicKey,
+            serverHostKey: presentedHostKey,
             kString: kString,
             initialExchangeBytes: &initialExchangeBytes,
             allocator: allocator,
@@ -118,7 +120,7 @@ extension MLKEM768X25519KeyExchange {
 
         let signature = try serverHostKey.sign(digest: exchangeHash)
         let reply = SSHMessage.KeyExchangeECDHReplyMessage(
-            hostKey: serverHostKey.publicKey,
+            hostKey: presentedHostKey,
             publicKey: sReplyBuffer,
             signature: signature
         )
