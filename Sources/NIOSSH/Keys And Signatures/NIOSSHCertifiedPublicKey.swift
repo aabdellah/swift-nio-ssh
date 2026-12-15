@@ -706,8 +706,8 @@ extension ByteBuffer {
 
             guard
                 let principals = rawPrincipals.readPrincipals(),
-                let criticalOptions = try rawCriticalOptions.readMapStringToString(),
-                let extensions = try rawExtensions.readMapStringToString(),
+                let criticalOptions = try rawCriticalOptions.readCertificateOptions(critical: true),
+                let extensions = try rawExtensions.readCertificateOptions(critical: false),
                 let signatureKey = try rawSignatureKey.readSSHPlainHostKey(),
                 let signature = try rawSignature.readSSHSignature()
             else {
@@ -796,23 +796,31 @@ extension ByteBuffer {
         return principals
     }
 
-    private mutating func readMapStringToString() throws -> [String: String]? {
+    /// Reads a certificate's critical options or extensions: a list of name and data string pairs, as OpenSSH
+    /// V_10_3_P1's cert_parse requires. A non-empty data field holds one string.
+    ///
+    /// - Critical options are read strictly: data that is not exactly one string, or a name given twice, refuses
+    ///   the certificate. OpenSSH refuses extra data and a repeated force-command or source-address
+    ///   (auth-options.c), and refuses every critical option on a host certificate.
+    /// - Extensions are read as OpenSSH reads them: their data is never required to be one string, and a
+    ///   repeated name is accepted. Data that is not exactly one string reads as "".
+    private mutating func readCertificateOptions(critical: Bool) throws -> [String: String]? {
         var map: [String: String] = [:]
 
         while self.readableBytes > 0 {
-            guard let key = self.readSSHStringAsString(), var valueString = self.readSSHString() else {
+            guard let key = self.readSSHStringAsString(), var data = self.readSSHString() else {
                 return nil
             }
-            // There's a weirdness here: if the value is non-empty, it's got a string _inside_ it. If it's
-            // empty, it doesn't.
-            let value: String
-            if valueString.readableBytes > 0 {
-                guard let innerString = valueString.readSSHStringAsString(), valueString.readableBytes == 0 else {
+            var value = ""
+            if data.readableBytes > 0 {
+                if let inner = data.readSSHStringAsString(), data.readableBytes == 0 {
+                    value = inner
+                } else if critical {
                     throw NIOSSHError.invalidSSHMessage(reason: "Invalid encoding of certificate map")
                 }
-                value = innerString
-            } else {
-                value = ""
+            }
+            if critical, map[key] != nil {
+                throw NIOSSHError.invalidCertificate(diagnostics: "Certificate has a repeated critical option")
             }
             map[key] = value
         }

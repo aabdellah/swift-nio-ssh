@@ -280,9 +280,11 @@ extension NIOSSHPublicKey.BackingKey: Equatable {
             return lhs.rawRepresentation == rhs.rawRepresentation
         case (.ecdsaP521(let lhs), .ecdsaP521(let rhs)):
             return lhs.rawRepresentation == rhs.rawRepresentation
-        case (.rsaSHA256(let lhs), .rsaSHA256(let rhs)):
-            return lhs == rhs
-        case (.rsaSHA512(let lhs), .rsaSHA512(let rhs)):
+        case (.rsaSHA256(let lhs), .rsaSHA256(let rhs)),
+            (.rsaSHA256(let lhs), .rsaSHA512(let rhs)),
+            (.rsaSHA512(let lhs), .rsaSHA256(let rhs)),
+            (.rsaSHA512(let lhs), .rsaSHA512(let rhs)):
+            // One RSA key whatever signature hash it carries, as OpenSSH's single KEY_RSA compares (sshkey_equal).
             return lhs == rhs
         case (.certified(let lhs), .certified(let rhs)):
             return lhs == rhs
@@ -316,11 +318,9 @@ extension NIOSSHPublicKey.BackingKey: Hashable {
         case .certified(let pkey):
             hasher.combine(5)
             hasher.combine(pkey)
-        case .rsaSHA256(let pkey):
+        case .rsaSHA256(let pkey), .rsaSHA512(let pkey):
+            // One identity for both signature hashes, matching ==.
             hasher.combine(6)
-            hasher.combine(pkey)
-        case .rsaSHA512(let pkey):
-            hasher.combine(7)
             hasher.combine(pkey)
         }
     }
