@@ -61,6 +61,7 @@ public struct NIOSSHCertifiedPublicKey {
         set {
             self.ensureUniqueStorage()
             self.backing.nonce = newValue
+            self.backing.signedBytesAsSent = nil
         }
     }
 
@@ -73,6 +74,7 @@ public struct NIOSSHCertifiedPublicKey {
         set {
             self.ensureUniqueStorage()
             self.backing.serial = newValue
+            self.backing.signedBytesAsSent = nil
         }
     }
 
@@ -84,6 +86,7 @@ public struct NIOSSHCertifiedPublicKey {
         set {
             self.ensureUniqueStorage()
             self.backing.type = newValue
+            self.backing.signedBytesAsSent = nil
         }
     }
 
@@ -95,6 +98,7 @@ public struct NIOSSHCertifiedPublicKey {
         set {
             self.ensureUniqueStorage()
             self.backing.key = newValue
+            self.backing.signedBytesAsSent = nil
         }
     }
 
@@ -107,6 +111,7 @@ public struct NIOSSHCertifiedPublicKey {
         set {
             self.ensureUniqueStorage()
             self.backing.keyID = newValue
+            self.backing.signedBytesAsSent = nil
         }
     }
 
@@ -123,6 +128,7 @@ public struct NIOSSHCertifiedPublicKey {
         set {
             self.ensureUniqueStorage()
             self.backing.validPrincipals = newValue
+            self.backing.signedBytesAsSent = nil
         }
     }
 
@@ -135,6 +141,7 @@ public struct NIOSSHCertifiedPublicKey {
         set {
             self.ensureUniqueStorage()
             self.backing.validAfter = newValue
+            self.backing.signedBytesAsSent = nil
         }
     }
 
@@ -147,6 +154,7 @@ public struct NIOSSHCertifiedPublicKey {
         set {
             self.ensureUniqueStorage()
             self.backing.validBefore = newValue
+            self.backing.signedBytesAsSent = nil
         }
     }
 
@@ -172,6 +180,7 @@ public struct NIOSSHCertifiedPublicKey {
         set {
             self.ensureUniqueStorage()
             self.backing.criticalOptions = newValue
+            self.backing.signedBytesAsSent = nil
         }
     }
 
@@ -184,6 +193,7 @@ public struct NIOSSHCertifiedPublicKey {
         set {
             self.ensureUniqueStorage()
             self.backing.extensions = newValue
+            self.backing.signedBytesAsSent = nil
         }
     }
 
@@ -195,6 +205,7 @@ public struct NIOSSHCertifiedPublicKey {
         set {
             self.ensureUniqueStorage()
             self.backing.signatureKey = newValue
+            self.backing.signedBytesAsSent = nil
         }
     }
 
@@ -307,8 +318,11 @@ extension NIOSSHCertifiedPublicKey {
             throw NIOSSHError.invalidCertificate(diagnostics: "Certificate is of unexpected type")
         }
 
-        // There's a special case: no principals means valid for any principal
-        guard self.validPrincipals.count == 0 || self.validPrincipals.contains(principal) else {
+        // As OpenSSH's sshkey_cert_check_authority: a certificate without principals is valid for none.
+        guard !self.validPrincipals.isEmpty else {
+            throw NIOSSHError.invalidCertificate(diagnostics: "Certificate lacks principal list")
+        }
+        guard self.validPrincipals.contains(principal) else {
             throw NIOSSHError.invalidCertificate(diagnostics: "Certificate is not valid for this principal")
         }
 
@@ -330,10 +344,23 @@ extension NIOSSHCertifiedPublicKey {
         return self.criticalOptions
     }
 
+    /// The bytes the CA signature covers: as sent, for a certificate read from the wire and not changed
+    /// since, as OpenSSH verifies them; otherwise this library's encoding of the fields.
     internal var signableBytes: ByteBuffer {
         var bytes = ByteBufferAllocator().buffer(capacity: 2048)
         bytes.writeSignableBytes(self)
         return bytes
+    }
+
+    /// The signed bytes exactly as a peer sent them, key name included; nil once any signed field changes.
+    fileprivate var signedBytesAsSent: ByteBuffer? {
+        get {
+            self.backing.signedBytesAsSent
+        }
+        set {
+            self.ensureUniqueStorage()
+            self.backing.signedBytesAsSent = newValue
+        }
     }
 
     static let p256KeyPrefix = "ecdsa-sha2-nistp256-cert-v01@openssh.com".utf8
@@ -512,6 +539,8 @@ extension NIOSSHCertifiedPublicKey {
 
         fileprivate var signature: NIOSSHSignature
 
+        fileprivate var signedBytesAsSent: ByteBuffer?
+
         fileprivate init(
             nonce: ByteBuffer,
             serial: UInt64,
@@ -562,6 +591,7 @@ extension NIOSSHCertifiedPublicKey {
             self.extensions = original.extensions
             self.signatureKey = original.signatureKey
             self.signature = original.signature
+            self.signedBytesAsSent = original.signedBytesAsSent
         }
     }
 
@@ -612,6 +642,9 @@ extension ByteBuffer {
 
     @discardableResult
     fileprivate mutating func writeSignableBytes(_ key: NIOSSHCertifiedPublicKey) -> Int {
+        if var asSent = key.signedBytesAsSent {
+            return self.writeBuffer(&asSent)
+        }
         var written = 0
         var nonceCopy = key.nonce
         written += self.writeSSHString(key.keyPrefix)
@@ -675,10 +708,15 @@ extension ByteBuffer {
                 let principals = rawPrincipals.readPrincipals(),
                 let criticalOptions = try rawCriticalOptions.readMapStringToString(),
                 let extensions = try rawExtensions.readMapStringToString(),
-                let signatureKey = try rawSignatureKey.readSSHHostKey(),
+                let signatureKey = try rawSignatureKey.readSSHPlainHostKey(),
                 let signature = try rawSignature.readSSHSignature()
             else {
                 throw NIOSSHError.invalidSSHMessage(reason: "invalid encoding of certified key")
+            }
+            // As OpenSSH's cert_parse: the signature key and the signature are each the whole of their
+            // string, so no byte can be added to a certificate outside what the CA signed.
+            guard rawSignatureKey.readableBytes == 0, rawSignature.readableBytes == 0 else {
+                throw NIOSSHError.invalidSSHMessage(reason: "trailing bytes in certified key")
             }
 
             // As OpenSSH's cert_parse: the CA signature is verified while the certificate is read, over the bytes
@@ -693,7 +731,7 @@ extension ByteBuffer {
                 throw NIOSSHError.invalidCertificateSignature
             }
 
-            return try NIOSSHCertifiedPublicKey(
+            var certificate = try NIOSSHCertifiedPublicKey(
                 nonce: nonce,
                 serial: serial,
                 type: NIOSSHCertifiedPublicKey.CertificateType(rawValue: rawType),
@@ -707,6 +745,8 @@ extension ByteBuffer {
                 signatureKey: signatureKey,
                 signature: signature
             )
+            certificate.signedBytesAsSent = signed
+            return certificate
         }
     }
 
@@ -767,7 +807,7 @@ extension ByteBuffer {
             // empty, it doesn't.
             let value: String
             if valueString.readableBytes > 0 {
-                guard let innerString = valueString.readSSHStringAsString() else {
+                guard let innerString = valueString.readSSHStringAsString(), valueString.readableBytes == 0 else {
                     throw NIOSSHError.invalidSSHMessage(reason: "Invalid encoding of certificate map")
                 }
                 value = innerString

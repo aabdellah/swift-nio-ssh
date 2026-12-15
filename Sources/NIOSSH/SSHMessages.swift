@@ -772,6 +772,10 @@ extension ByteBuffer {
             else {
                 return nil
             }
+            // As OpenSSH's kex reply readers: the host key and the signature are each the whole of their string.
+            guard hostKeyBytes.readableBytes == 0, signatureBytes.readableBytes == 0 else {
+                throw NIOSSHError.invalidSSHMessage(reason: "trailing bytes in key exchange reply")
+            }
 
             return SSHMessage.KeyExchangeECDHReplyMessage(hostKey: hostKey, publicKey: publicKey, signature: signature)
         }

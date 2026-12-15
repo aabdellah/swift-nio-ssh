@@ -53,6 +53,10 @@ public struct NIOSSHPublicKey: Sendable, Hashable {
         guard let key = try buffer.readSSHHostKey() else {
             throw NIOSSHError.invalidOpenSSHPublicKey(reason: "incomplete key data")
         }
+        // As OpenSSH's sshkey_from_blob: the key must be the whole blob.
+        guard buffer.readableBytes == 0 else {
+            throw NIOSSHError.invalidOpenSSHPublicKey(reason: "trailing bytes after key data")
+        }
         guard key.keyPrefix.elementsEqual(keyIdentifier.utf8) else {
             throw NIOSSHError.invalidOpenSSHPublicKey(reason: "inconsistent key type within openssh key format")
         }
@@ -384,8 +388,23 @@ extension ByteBuffer {
         }
     }
 
+    /// Reads a plain public key, as OpenSSH reads a certificate's signature key (allow_cert off): a
+    /// certificate is refused by its name, before any of it is read.
+    mutating func readSSHPlainHostKey() throws -> NIOSSHPublicKey? {
+        try self.rewindOnNilOrError { buffer in
+            guard let keyIdentifierBytes = buffer.readSSHString() else {
+                return nil
+            }
+            return try buffer.readPublicKeyWithoutPrefixForIdentifier(
+                keyIdentifierBytes.readableBytesView,
+                allowingCertificate: false
+            )
+        }
+    }
+
     mutating func readPublicKeyWithoutPrefixForIdentifier<Bytes: Collection>(
-        _ keyIdentifierBytes: Bytes
+        _ keyIdentifierBytes: Bytes,
+        allowingCertificate: Bool = true
     ) throws -> NIOSSHPublicKey? where Bytes.Element == UInt8 {
         try self.rewindOnNilOrError { buffer in
             if keyIdentifierBytes.elementsEqual(NIOSSHPublicKey.ed25519PublicKeyPrefix) {
@@ -397,10 +416,18 @@ extension ByteBuffer {
             } else if keyIdentifierBytes.elementsEqual(NIOSSHPublicKey.ecdsaP521PublicKeyPrefix) {
                 return try buffer.readECDSAP521PublicKey()
             } else if keyIdentifierBytes.elementsEqual(NIOSSHPublicKey.rsaPublicKeyPrefix)
-                || keyIdentifierBytes.elementsEqual("rsa-sha2-256".utf8) {
-                return try buffer.readRSAPublicKey(variant: .sha256)
-            } else if keyIdentifierBytes.elementsEqual("rsa-sha2-512".utf8) {
-                return try buffer.readRSAPublicKey(variant: .sha512)
+                || keyIdentifierBytes.elementsEqual("rsa-sha2-256".utf8)
+                || keyIdentifierBytes.elementsEqual("rsa-sha2-512".utf8)
+            {
+                // As OpenSSH, which reads all three names as one KEY_RSA: the key is plain RSA whatever
+                // signature name the blob carries, so it equals the same key read as ssh-rsa.
+                return try buffer.readRSAPublicKey()
+            } else if !allowingCertificate {
+                let name = String(decoding: keyIdentifierBytes, as: UTF8.self)
+                if name.hasSuffix("-cert-v01@openssh.com") {
+                    throw NIOSSHError.invalidCertificate(diagnostics: "Certificate may not be signed by certified key")
+                }
+                throw NIOSSHError.unknownPublicKey(algorithm: name)
             } else {
                 // We don't know this public key type. Maybe the certified keys do.
                 return try buffer.readCertifiedKeyWithoutKeyPrefix(keyIdentifierBytes).map(NIOSSHPublicKey.init)
@@ -448,20 +475,14 @@ extension ByteBuffer {
         return writtenBytes
     }
 
-    /// An internal enum to distinguish between RSA SHA-256 and RSA SHA-512 key variants.
-    fileprivate enum RSAKeyVariant {
-        case sha256
-        case sha512
-    }
-
     /// A helper function that reads an RSA public key.
     ///
     /// Not safe to call from arbitrary code as this does not return the reader index on failure: it relies on the caller performing
     /// the rewind.
-    private mutating func readRSAPublicKey(variant: RSAKeyVariant = .sha256) throws -> NIOSSHPublicKey? {
+    private mutating func readRSAPublicKey() throws -> NIOSSHPublicKey? {
         // For RSA the key format is mpint e (public exponent) followed by mpint n (modulus).
         guard let eBytes = self.readSSHString(),
-              let nBytes = self.readSSHString()
+            let nBytes = self.readSSHString()
         else {
             return nil
         }
@@ -474,12 +495,7 @@ extension ByteBuffer {
         }
         // The initializer refuses a modulus outside 2048...16384 bits with `rsaKeySizeOutOfRange`.
         let key = try NIOSSHRSAPublicKey(modulus: nBytes.readableBytesView, publicExponent: eBytes.readableBytesView)
-        switch variant {
-        case .sha256:
-            return NIOSSHPublicKey(backingKey: .rsaSHA256(key))
-        case .sha512:
-            return NIOSSHPublicKey(backingKey: .rsaSHA512(key))
-        }
+        return NIOSSHPublicKey(backingKey: .rsaSHA256(key))
     }
 
     /// A helper function that reads an Ed25519 public key.

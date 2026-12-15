@@ -179,34 +179,25 @@ final class CertifiedKeyTests: XCTestCase {
         XCTAssertEqual(criticalOptions, ["cats": "dogs"])
     }
 
-    func testStraightForwardHappyPathVerificationUserEd25519() throws {
+    func testAUserCertificateWithoutPrincipalsIsRefusedForEveryPrincipal() throws {
         let caKey = try NIOSSHPublicKey(openSSHPublicKey: Fixtures.caPublicKey)
         let userKey = try NIOSSHCertifiedPublicKey(NIOSSHPublicKey(openSSHPublicKey: Fixtures.ed25519User))!
+        XCTAssertEqual(userKey.validPrincipals, [])
 
-        // Let's try any random principal: this will be good for anything
-        var criticalOptions = try userKey.validate(
-            principal: "foo",
-            type: .user,
-            allowedAuthoritySigningKeys: [caKey],
-            acceptableCriticalOptions: ["force-command"]
-        )
-        XCTAssertEqual(criticalOptions, ["force-command": "uname -a"])
-
-        criticalOptions = try userKey.validate(
-            principal: "bar",
-            type: .user,
-            allowedAuthoritySigningKeys: [caKey],
-            acceptableCriticalOptions: ["force-command"]
-        )
-        XCTAssertEqual(criticalOptions, ["force-command": "uname -a"])
-
-        criticalOptions = try userKey.validate(
-            principal: "qwerty",
-            type: .user,
-            allowedAuthoritySigningKeys: [caKey],
-            acceptableCriticalOptions: ["force-command"]
-        )
-        XCTAssertEqual(criticalOptions, ["force-command": "uname -a"])
+        // OpenSSH refuses a certificate with no principals (sshkey.c, "Certificate lacks principal list"),
+        // so an empty list matches no principal at all.
+        for principal in ["foo", "bar", "qwerty"] {
+            XCTAssertThrowsError(
+                try userKey.validate(
+                    principal: principal,
+                    type: .user,
+                    allowedAuthoritySigningKeys: [caKey],
+                    acceptableCriticalOptions: ["force-command"]
+                )
+            ) { error in
+                XCTAssertEqual((error as? NIOSSHError)?.type, .invalidCertificate)
+            }
+        }
     }
 
     func testKeysThatDontMatchPrincipalAreRejected() throws {
@@ -285,7 +276,6 @@ final class CertifiedKeyTests: XCTestCase {
         let badCAKey = NIOSSHPrivateKey(p256Key: .init()).publicKey
         let userKey = try NIOSSHCertifiedPublicKey(NIOSSHPublicKey(openSSHPublicKey: Fixtures.p256User))!
         let hostKey = try NIOSSHCertifiedPublicKey(NIOSSHPublicKey(openSSHPublicKey: Fixtures.p384Host))!
-        let edKey = try NIOSSHCertifiedPublicKey(NIOSSHPublicKey(openSSHPublicKey: Fixtures.ed25519User))!
         XCTAssertNoThrow(
             try userKey.validate(principal: "foo", type: .user, allowedAuthoritySigningKeys: [badCAKey, caKey])
         )
@@ -295,14 +285,6 @@ final class CertifiedKeyTests: XCTestCase {
                 type: .host,
                 allowedAuthoritySigningKeys: [badCAKey, caKey],
                 acceptableCriticalOptions: ["cats"]
-            )
-        )
-        XCTAssertNoThrow(
-            try edKey.validate(
-                principal: "foo",
-                type: .user,
-                allowedAuthoritySigningKeys: [badCAKey, caKey],
-                acceptableCriticalOptions: ["force-command"]
             )
         )
     }
@@ -714,23 +696,16 @@ final class CertifiedKeyTests: XCTestCase {
     func testParsingNamesTheUnreadableAlgorithmOfACertificateSigningKey() throws {
         // A CA key this library cannot read (a security-key CA) ends the parse with unknownPublicKey, which
         // names the algorithm so a client can say which one it refused.
-        func string(_ bytes: [UInt8]) -> [UInt8] {
-            var length = UInt32(bytes.count).bigEndian
-            return withUnsafeBytes(of: &length) { Array($0) } + bytes
-        }
-        func integer<I: FixedWidthInteger>(_ value: I) -> [UInt8] {
-            var big = value.bigEndian
-            return withUnsafeBytes(of: &big) { Array($0) }
-        }
+        let string = WireBytes.string
         let caKey =
             string(Array("sk-ssh-ed25519@openssh.com".utf8)) + string(Array(repeating: 9, count: 32))
             + string(Array("ssh:".utf8))
         var blob = string(Array("ssh-ed25519-cert-v01@openssh.com".utf8))
         blob += string(Array(repeating: 7, count: 32))
         blob += string(Array(Curve25519.Signing.PrivateKey().publicKey.rawRepresentation))
-        blob += integer(UInt64(1)) + integer(UInt32(2)) + string(Array("sk-ca".utf8))
+        blob += WireBytes.integer(UInt64(1)) + WireBytes.integer(UInt32(2)) + string(Array("sk-ca".utf8))
         blob += string(string(Array("host.example".utf8)))
-        blob += integer(UInt64(0)) + integer(UInt64.max)
+        blob += WireBytes.integer(UInt64(0)) + WireBytes.integer(UInt64.max)
         blob += string([]) + string([]) + string([])
         blob += string(caKey)
         blob += string(string(Array("sk-ssh-ed25519@openssh.com".utf8)) + string(Array(repeating: 1, count: 64)))
@@ -742,14 +717,283 @@ final class CertifiedKeyTests: XCTestCase {
     }
 
     func testParsingVerifiesTheSignatureOverTheBytesAsSent() throws {
-        // A certificate signed over critical options in the order the CA wrote them still verifies after a
-        // round trip through the wire codec.
+        // A CA may write its extensions in an order this library's encoder would not (unsorted here). OpenSSH
+        // verifies the signature over the bytes as sent, so the certificate parses, validates, and is written
+        // back out exactly as the CA signed it.
         let ca = Curve25519.Signing.PrivateKey()
-        let cert = try makeTestHostCertificate(hostKey: NIOSSHPrivateKey(ed25519Key: .init()), ca: ca, principals: ["host.example"])
-        var buffer = ByteBufferAllocator().buffer(capacity: 1024)
-        buffer.writeSSHHostKey(NIOSSHPublicKey(cert))
-        let parsed = try XCTUnwrap(try buffer.readSSHHostKey())
-        XCTAssertEqual(NIOSSHCertifiedPublicKey(parsed), cert)
+        var bytes = CertificateBytes(ca: ca)
+        bytes.extensions =
+            WireBytes.string(Array("permit-pty".utf8)) + WireBytes.string([])
+            + WireBytes.string(Array("permit-agent-forwarding".utf8)) + WireBytes.string([])
+        let blob = try bytes.blob(signedBy: ca)
+        let cert = try XCTUnwrap(NIOSSHCertifiedPublicKey(try NIOSSHPublicKey(openSSHPublicKey: bytes.line(blob))))
+        XCTAssertEqual(cert.extensions, ["permit-pty": "", "permit-agent-forwarding": ""])
+        XCTAssertNoThrow(
+            try cert.validate(
+                principal: "host.example",
+                type: .host,
+                allowedAuthoritySigningKeys: [NIOSSHPrivateKey(ed25519Key: ca).publicKey]
+            )
+        )
+        var written = ByteBufferAllocator().buffer(capacity: blob.count)
+        written.writeSSHHostKey(NIOSSHPublicKey(cert))
+        XCTAssertEqual(Array(written.readableBytesView), blob)
+
+        // Changing a signed field drops the bytes as sent: the certificate is re-encoded and no longer verifies.
+        var changed = cert
+        changed.keyID = "other"
+        XCTAssertThrowsError(
+            try changed.validate(
+                principal: "host.example",
+                type: .host,
+                allowedAuthoritySigningKeys: [NIOSSHPrivateKey(ed25519Key: ca).publicKey]
+            )
+        ) { error in
+            XCTAssertEqual((error as? NIOSSHError)?.type, .invalidCertificate)
+        }
+    }
+
+    private func assertRefusedAsTrailingBytes(_ line: String, line callLine: UInt = #line) {
+        XCTAssertThrowsError(try NIOSSHPublicKey(openSSHPublicKey: line), line: callLine) { error in
+            XCTAssertEqual((error as? NIOSSHError)?.type, .invalidSSHMessage, line: callLine)
+        }
+    }
+
+    func testParsingRefusesTrailingBytesAfterTheCertificateAuthorityKey() throws {
+        // As OpenSSH's sshkey_from_blob_internal: the signature key must be the whole of its string. The CA
+        // signs the extra byte, so only the parser can refuse it.
+        let ca = Curve25519.Signing.PrivateKey()
+        var bytes = CertificateBytes(ca: ca)
+        XCTAssertNoThrow(try NIOSSHPublicKey(openSSHPublicKey: bytes.line(try bytes.blob(signedBy: ca))))
+        bytes.caKey += [0]
+        self.assertRefusedAsTrailingBytes(bytes.line(try bytes.blob(signedBy: ca)))
+    }
+
+    func testParsingRefusesTrailingBytesAfterTheCertificateSignature() throws {
+        // The signature lies outside the signed range: without this refusal anyone could append to it and
+        // the certificate would still verify.
+        let ca = Curve25519.Signing.PrivateKey()
+        let bytes = CertificateBytes(ca: ca)
+        self.assertRefusedAsTrailingBytes(bytes.line(try bytes.blob(signedBy: ca, appendingToSignature: [0])))
+    }
+
+    func testParsingRefusesTrailingBytesInsideAnOptionValue() throws {
+        // As OpenSSH's option parsers: a non-empty value holds one string and nothing after it.
+        let ca = Curve25519.Signing.PrivateKey()
+        var extensionBytes = CertificateBytes(ca: ca)
+        extensionBytes.extensions =
+            WireBytes.string(Array("permit-pty".utf8)) + WireBytes.string(WireBytes.string(Array("v".utf8)) + [0])
+        self.assertRefusedAsTrailingBytes(extensionBytes.line(try extensionBytes.blob(signedBy: ca)))
+
+        var optionBytes = CertificateBytes(ca: ca)
+        optionBytes.criticalOptions =
+            WireBytes.string(Array("force-command".utf8)) + WireBytes.string(WireBytes.string(Array("v".utf8)) + [0])
+        self.assertRefusedAsTrailingBytes(optionBytes.line(try optionBytes.blob(signedBy: ca)))
+    }
+
+    func testParsingRefusesAPrincipalListWithAPartialEntry() throws {
+        let ca = Curve25519.Signing.PrivateKey()
+        var bytes = CertificateBytes(ca: ca)
+        bytes.principals = WireBytes.string(Array("host.example".utf8)) + [0, 0]
+        self.assertRefusedAsTrailingBytes(bytes.line(try bytes.blob(signedBy: ca)))
+    }
+
+    func testParsingRefusesTrailingBytesInsideAnECDSASignature() throws {
+        // As OpenSSH's ssh_ecdsa_verify: r and s are the whole inner signature.
+        let ca = P256.Signing.PrivateKey()
+        var bytes = CertificateBytes(ca: Curve25519.Signing.PrivateKey())
+        bytes.caKey =
+            WireBytes.string(Array("ecdsa-sha2-nistp256".utf8)) + WireBytes.string(Array("nistp256".utf8))
+            + WireBytes.string(Array(ca.publicKey.x963Representation))
+        func signed(trailing: [UInt8]) throws -> [UInt8] {
+            let raw = Array(try ca.signature(for: bytes.signedPart).rawRepresentation)
+            let inner = WireBytes.mpint(Array(raw[..<32])) + WireBytes.mpint(Array(raw[32...])) + trailing
+            return bytes.signedPart
+                + WireBytes.string(WireBytes.string(Array("ecdsa-sha2-nistp256".utf8)) + WireBytes.string(inner))
+        }
+        XCTAssertNoThrow(try NIOSSHPublicKey(openSSHPublicKey: bytes.line(try signed(trailing: []))))
+        self.assertRefusedAsTrailingBytes(bytes.line(try signed(trailing: [0])))
+    }
+
+    func testOpenSSHPublicKeyRefusesTrailingBytesAfterTheKey() throws {
+        let plain = NIOSSHPrivateKey(ed25519Key: .init()).publicKey
+        var buffer = ByteBufferAllocator().buffer(capacity: 64)
+        buffer.writeSSHHostKey(plain)
+        let blob = Array(buffer.readableBytesView)
+        XCTAssertEqual(
+            try NIOSSHPublicKey(openSSHPublicKey: "ssh-ed25519 \(Data(blob).base64EncodedString())"),
+            plain
+        )
+        XCTAssertThrowsError(
+            try NIOSSHPublicKey(openSSHPublicKey: "ssh-ed25519 \(Data(blob + [0]).base64EncodedString())")
+        ) { error in
+            XCTAssertEqual((error as? NIOSSHError)?.type, .invalidOpenSSHPublicKey)
+        }
+
+        let ca = Curve25519.Signing.PrivateKey()
+        let bytes = CertificateBytes(ca: ca)
+        XCTAssertThrowsError(try NIOSSHPublicKey(openSSHPublicKey: bytes.line(try bytes.blob(signedBy: ca) + [0]))) {
+            error in
+            XCTAssertEqual((error as? NIOSSHError)?.type, .invalidOpenSSHPublicKey)
+        }
+    }
+
+    func testParsingRefusesEveryTruncationOfACertificate() throws {
+        // Cut at every length, a certificate never becomes a key.
+        let ca = Curve25519.Signing.PrivateKey()
+        let bytes = CertificateBytes(ca: ca)
+        let blob = try bytes.blob(signedBy: ca)
+        for length in 0..<blob.count {
+            var buffer = ByteBuffer(bytes: blob[..<length])
+            XCTAssertNil(try? buffer.readSSHHostKey(), "length \(length)")
+            XCTAssertThrowsError(
+                try NIOSSHPublicKey(openSSHPublicKey: bytes.line(Array(blob[..<length]))),
+                "length \(length)"
+            )
+        }
+        var whole = ByteBuffer(bytes: blob)
+        XCTAssertNotNil(try whole.readSSHHostKey())
+    }
+
+    func testParsingRefusesACertificateAuthorityKeyThatIsACertificate() throws {
+        // As OpenSSH's cert_parse, which reads the signature key with certificates off: a certificate as CA
+        // key is refused by its name, before it is read. Its own CA signature is bad here, so reading it
+        // would end with a different error.
+        let ca = Curve25519.Signing.PrivateKey()
+        let nested = try makeTestHostCertificate(
+            hostKey: NIOSSHPrivateKey(ed25519Key: .init()),
+            ca: ca,
+            principals: ["host.example"],
+            signedBy: Curve25519.Signing.PrivateKey()
+        )
+        var nestedBuffer = ByteBufferAllocator().buffer(capacity: 512)
+        nestedBuffer.writeSSHHostKey(NIOSSHPublicKey(nested))
+        var bytes = CertificateBytes(ca: ca)
+        bytes.caKey = Array(nestedBuffer.readableBytesView)
+        XCTAssertThrowsError(try NIOSSHPublicKey(openSSHPublicKey: bytes.line(try bytes.blob(signedBy: ca)))) {
+            error in
+            XCTAssertEqual((error as? NIOSSHError)?.type, .invalidCertificate)
+        }
+    }
+
+    func testAnRSAKeyBlobNamedForASignatureIsThePlainRSAKey() throws {
+        // OpenSSH reads ssh-rsa, rsa-sha2-256 and rsa-sha2-512 key blobs as one KEY_RSA, so a key, and a CA
+        // key, named for a signature algorithm equals the same key read as ssh-rsa and is written as ssh-rsa.
+        let rsa = try NIOSSHRSAPrivateKey(generatingModulusBits: 2048)
+        func keyBlob(_ name: String) -> [UInt8] {
+            WireBytes.string(Array(name.utf8)) + WireBytes.mpint(rsa.publicKey.publicExponent)
+                + WireBytes.mpint(rsa.publicKey.modulus)
+        }
+        var plainBuffer = ByteBuffer(bytes: keyBlob("ssh-rsa"))
+        let plain = try XCTUnwrap(try plainBuffer.readSSHHostKey())
+        for name in ["rsa-sha2-256", "rsa-sha2-512"] {
+            var buffer = ByteBuffer(bytes: keyBlob(name))
+            let key = try XCTUnwrap(try buffer.readSSHHostKey(), name)
+            XCTAssertEqual(key, plain, name)
+            var written = ByteBufferAllocator().buffer(capacity: 512)
+            written.writeSSHHostKey(key)
+            XCTAssertEqual(Array(written.readableBytesView), keyBlob("ssh-rsa"), name)
+        }
+
+        var bytes = CertificateBytes(ca: Curve25519.Signing.PrivateKey())
+        bytes.caKey = keyBlob("rsa-sha2-512")
+        let signature = Array(try rsa.signature(for: bytes.signedPart, hash: .sha512))
+        let blob =
+            bytes.signedPart
+            + WireBytes.string(WireBytes.string(Array("rsa-sha2-512".utf8)) + WireBytes.string(signature))
+        let cert = try XCTUnwrap(NIOSSHCertifiedPublicKey(try NIOSSHPublicKey(openSSHPublicKey: bytes.line(blob))))
+        XCTAssertEqual(cert.signatureKey, plain)
+        XCTAssertNoThrow(
+            try cert.validate(principal: "host.example", type: .host, allowedAuthoritySigningKeys: [plain])
+        )
+    }
+
+    func testValidateRefusesACertificateWithoutPrincipals() throws {
+        // As OpenSSH's sshkey_cert_check_authority: an empty principal list is valid for no name, host or user.
+        let ca = Curve25519.Signing.PrivateKey()
+        let caKey = NIOSSHPrivateKey(ed25519Key: ca).publicKey
+        let host = try makeTestHostCertificate(hostKey: NIOSSHPrivateKey(ed25519Key: .init()), ca: ca, principals: [])
+        XCTAssertThrowsError(
+            try host.validate(principal: "host.example", type: .host, allowedAuthoritySigningKeys: [caKey])
+        ) { error in
+            XCTAssertEqual((error as? NIOSSHError)?.type, .invalidCertificate)
+        }
+        let user = try makeTestHostCertificate(
+            hostKey: NIOSSHPrivateKey(ed25519Key: .init()),
+            ca: ca,
+            principals: [],
+            type: .user
+        )
+        XCTAssertThrowsError(
+            try user.validate(principal: "user", type: .user, allowedAuthoritySigningKeys: [caKey])
+        ) { error in
+            XCTAssertEqual((error as? NIOSSHError)?.type, .invalidCertificate)
+        }
+    }
+
+    func testValidateRefusesAHostCertificateWithAnUnknownCriticalOption() throws {
+        let ca = Curve25519.Signing.PrivateKey()
+        let cert = try makeTestHostCertificate(
+            hostKey: NIOSSHPrivateKey(ed25519Key: .init()),
+            ca: ca,
+            principals: ["host.example"],
+            criticalOptions: ["unknown@example.com": ""]
+        )
+        XCTAssertThrowsError(
+            try cert.validate(
+                principal: "host.example",
+                type: .host,
+                allowedAuthoritySigningKeys: [NIOSSHPrivateKey(ed25519Key: ca).publicKey]
+            )
+        ) { error in
+            XCTAssertEqual((error as? NIOSSHError)?.type, .invalidCertificate)
+        }
+    }
+
+    func testValidateRefusesAZeroValidityWindowAndAcceptsForever() throws {
+        let ca = Curve25519.Signing.PrivateKey()
+        let caKey = NIOSSHPrivateKey(ed25519Key: ca).publicKey
+        let zero = try makeTestHostCertificate(
+            hostKey: NIOSSHPrivateKey(ed25519Key: .init()),
+            ca: ca,
+            principals: ["host.example"],
+            validBefore: 0
+        )
+        XCTAssertThrowsError(
+            try zero.validate(principal: "host.example", type: .host, allowedAuthoritySigningKeys: [caKey])
+        ) { error in
+            XCTAssertEqual((error as? NIOSSHError)?.type, .invalidCertificate)
+        }
+        let forever = try makeTestHostCertificate(
+            hostKey: NIOSSHPrivateKey(ed25519Key: .init()),
+            ca: ca,
+            principals: ["host.example"]
+        )
+        XCTAssertEqual(forever.validAfter, 0)
+        XCTAssertEqual(forever.validBefore, .max)
+        XCTAssertNoThrow(
+            try forever.validate(principal: "host.example", type: .host, allowedAuthoritySigningKeys: [caKey])
+        )
+    }
+
+    func testAnUnknownAlgorithmNameStaysOutOfTheDescription() throws {
+        // A peer's algorithm name is its own text: it is kept bounded in unknownAlgorithm and never reaches
+        // the diagnostics or the description, for keys and signatures alike.
+        let name = String(repeating: "x", count: 64 * 1024)
+        var key = ByteBuffer(bytes: WireBytes.string(Array(name.utf8)) + WireBytes.string([1]))
+        XCTAssertThrowsError(try key.readSSHHostKey()) { error in
+            let error = error as? NIOSSHError
+            XCTAssertEqual(error?.type, .unknownPublicKey)
+            XCTAssertEqual(error?.unknownAlgorithm, String(repeating: "x", count: 64))
+            XCTAssertLessThan(String(describing: error).utf8.count, 200)
+        }
+        var signature = ByteBuffer(bytes: WireBytes.string(Array(name.utf8)) + WireBytes.string([1]))
+        XCTAssertThrowsError(try signature.readSSHSignature()) { error in
+            let error = error as? NIOSSHError
+            XCTAssertEqual(error?.type, .unknownSignature)
+            XCTAssertEqual(error?.unknownAlgorithm, String(repeating: "x", count: 64))
+            XCTAssertLessThan(String(describing: error).utf8.count, 200)
+        }
     }
 
     func testNonCertifiedKeysDontAllowConstruction() throws {
@@ -764,19 +1008,22 @@ func makeTestHostCertificate(
     hostKey: NIOSSHPrivateKey,
     ca: Curve25519.Signing.PrivateKey,
     principals: [String],
+    type: NIOSSHCertifiedPublicKey.CertificateType = .host,
+    validBefore: UInt64 = .max,
+    criticalOptions: [String: String] = [:],
     signedBy signer: Curve25519.Signing.PrivateKey? = nil
 ) throws -> NIOSSHCertifiedPublicKey {
     let caKey = NIOSSHPrivateKey(ed25519Key: ca)
     var cert = try NIOSSHCertifiedPublicKey(
         nonce: ByteBuffer(bytes: Array(repeating: 7, count: 32)),
         serial: 1,
-        type: .host,
+        type: type,
         key: hostKey.publicKey,
         keyID: "test-host",
         validPrincipals: principals,
         validAfter: 0,
-        validBefore: .max,
-        criticalOptions: [:],
+        validBefore: validBefore,
+        criticalOptions: criticalOptions,
         extensions: [:],
         signatureKey: caKey.publicKey,
         signature: try caKey.sign(digest: SHA256.hash(data: [0]))
@@ -784,4 +1031,58 @@ func makeTestHostCertificate(
     let signature = try (signer ?? ca).signature(for: cert.signableBytes.readableBytesView)
     cert.signature = NIOSSHSignature(backingSignature: .ed25519(.data(signature)))
     return cert
+}
+
+/// SSH wire encodings for building certificates byte by byte.
+enum WireBytes {
+    static func string(_ bytes: [UInt8]) -> [UInt8] {
+        integer(UInt32(bytes.count)) + bytes
+    }
+
+    static func integer<I: FixedWidthInteger>(_ value: I) -> [UInt8] {
+        var big = value.bigEndian
+        return withUnsafeBytes(of: &big) { Array($0) }
+    }
+
+    /// A positive mpint (RFC 4251 section 5) from a big-endian magnitude.
+    static func mpint(_ magnitude: [UInt8]) -> [UInt8] {
+        let stripped = Array(magnitude.drop(while: { $0 == 0 }))
+        return string(stripped.first.map { $0 & 0x80 != 0 } == true ? [0] + stripped : stripped)
+    }
+}
+
+/// An Ed25519 host certificate laid out field by field, so a test can write any field as a CA might,
+/// then sign the result as written.
+struct CertificateBytes {
+    var nonce: [UInt8] = Array(repeating: 7, count: 32)
+    var hostKey: [UInt8] = WireBytes.string(Array(Curve25519.Signing.PrivateKey().publicKey.rawRepresentation))
+    var principals: [UInt8] = WireBytes.string(Array("host.example".utf8))
+    var criticalOptions: [UInt8] = []
+    var extensions: [UInt8] = []
+    var caKey: [UInt8]
+
+    init(ca: Curve25519.Signing.PrivateKey) {
+        self.caKey =
+            WireBytes.string(Array("ssh-ed25519".utf8)) + WireBytes.string(Array(ca.publicKey.rawRepresentation))
+    }
+
+    var signedPart: [UInt8] {
+        WireBytes.string(Array("ssh-ed25519-cert-v01@openssh.com".utf8)) + WireBytes.string(self.nonce)
+            + self.hostKey + WireBytes.integer(UInt64(1)) + WireBytes.integer(UInt32(2))
+            + WireBytes.string(Array("test-host".utf8)) + WireBytes.string(self.principals)
+            + WireBytes.integer(UInt64(0)) + WireBytes.integer(UInt64.max) + WireBytes.string(self.criticalOptions)
+            + WireBytes.string(self.extensions) + WireBytes.string([]) + WireBytes.string(self.caKey)
+    }
+
+    func blob(signedBy ca: Curve25519.Signing.PrivateKey, appendingToSignature extra: [UInt8] = []) throws -> [UInt8] {
+        let signature = Array(try ca.signature(for: self.signedPart))
+        return self.signedPart
+            + WireBytes.string(
+                WireBytes.string(Array("ssh-ed25519".utf8)) + WireBytes.string(signature) + extra
+            )
+    }
+
+    func line(_ blob: [UInt8]) -> String {
+        "ssh-ed25519-cert-v01@openssh.com \(Data(blob).base64EncodedString())"
+    }
 }

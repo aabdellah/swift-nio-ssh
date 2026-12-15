@@ -269,7 +269,10 @@ extension ByteBuffer {
         return writtenLength
     }
 
-    private mutating func writeRSASignature(signatureBytes: NIOSSHSignature.BackingSignature.RawBytes, prefix: String.UTF8View) -> Int {
+    private mutating func writeRSASignature(
+        signatureBytes: NIOSSHSignature.BackingSignature.RawBytes,
+        prefix: String.UTF8View
+    ) -> Int {
         // The RSA signature format is the algorithm prefix, followed by the raw signature bytes.
         var writtenLength = self.writeSSHString(prefix)
 
@@ -340,6 +343,10 @@ extension ByteBuffer {
         else {
             return nil
         }
+        // As OpenSSH's ssh_ecdsa_verify: r and s are the whole signature.
+        guard signatureBytes.readableBytes == 0 else {
+            throw NIOSSHError.invalidSSHMessage(reason: "trailing bytes in ECDSA signature")
+        }
 
         // Time to put these into the raw format that CryptoKit wants. This is r || s, with each
         // integer explicitly left-padded with zeros.
@@ -361,6 +368,10 @@ extension ByteBuffer {
         else {
             return nil
         }
+        // As OpenSSH's ssh_ecdsa_verify: r and s are the whole signature.
+        guard signatureBytes.readableBytes == 0 else {
+            throw NIOSSHError.invalidSSHMessage(reason: "trailing bytes in ECDSA signature")
+        }
 
         // Time to put these into the raw format that CryptoKit wants. This is r || s, with each
         // integer explicitly left-padded with zeros.
@@ -381,6 +392,10 @@ extension ByteBuffer {
             let sBytes = signatureBytes.readSSHString()
         else {
             return nil
+        }
+        // As OpenSSH's ssh_ecdsa_verify: r and s are the whole signature.
+        guard signatureBytes.readableBytes == 0 else {
+            throw NIOSSHError.invalidSSHMessage(reason: "trailing bytes in ECDSA signature")
         }
 
         // Time to put these into the raw format that CryptoKit wants. This is r || s, with each

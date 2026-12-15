@@ -40,8 +40,8 @@ public struct NIOSSHError: Error {
     public private(set) var negotiationFailure: NegotiationFailure? = nil
 
     /// The key or signature algorithm name the peer sent that this library cannot read, when `type` is
-    /// `unknownPublicKey`; nil for every other error. It is the peer's own text, cut to 64 bytes: the
-    /// caller escapes it before it shows it.
+    /// `unknownPublicKey` or `unknownSignature`; nil for every other error. It is the peer's own text, cut
+    /// to 64 bytes and kept out of the diagnostics and `description`: the caller escapes it before it shows it.
     public private(set) var unknownAlgorithm: String? = nil
 }
 
@@ -81,14 +81,16 @@ extension NIOSSHError {
 
     @inline(never)
     internal static func unknownPublicKey(algorithm: String) -> NIOSSHError {
-        var error = NIOSSHError(type: .unknownPublicKey, diagnostics: algorithm)
+        var error = NIOSSHError(type: .unknownPublicKey, diagnostics: nil)
         error.unknownAlgorithm = String(decoding: algorithm.utf8.prefix(64), as: UTF8.self)
         return error
     }
 
     @inline(never)
     internal static func unknownSignature(algorithm: String) -> NIOSSHError {
-        NIOSSHError(type: .unknownSignature, diagnostics: algorithm)
+        var error = NIOSSHError(type: .unknownSignature, diagnostics: nil)
+        error.unknownAlgorithm = String(decoding: algorithm.utf8.prefix(64), as: UTF8.self)
+        return error
     }
 
     @inline(never)

@@ -692,7 +692,9 @@ final class SSHKeyExchangeStateMachineTests: XCTestCase {
             let server = SSHKeyExchangeStateMachine(
                 allocator: allocator,
                 loop: loop,
-                role: .server(.init(hostKeys: [.init(ed25519Key: .init())], userAuthDelegate: DenyAllServerAuthDelegate())),
+                role: .server(
+                    .init(hostKeys: [.init(ed25519Key: .init())], userAuthDelegate: DenyAllServerAuthDelegate())
+                ),
                 remoteVersion: Constants.version,
                 protectionSchemes: [AES256GCMOpenSSHTransportProtection.self],
                 previousSessionIdentifier: nil
@@ -1452,6 +1454,123 @@ final class SSHKeyExchangeStateMachineTests: XCTestCase {
         XCTAssertThrowsError(try client.handle(keyExchangeReply: ecdhReply)) { error in
             XCTAssertEqual((error as? NIOSSHError)?.type, .invalidHostKeyForKeyExchange)
         }
+    }
+
+    /// Runs a key exchange between a client preferring `clientPreferred` and a server holding `hostKey` and
+    /// `hostCertificates`, lets `tamper` rewrite the server's reply, and returns what the client makes of it.
+    private func clientHandlingReply(
+        clientPreferred: [Substring]?,
+        hostKey: NIOSSHPrivateKey,
+        hostCertificates: [NIOSSHCertifiedPublicKey],
+        delegate: NIOSSHClientServerAuthenticationDelegate,
+        tamper: (inout SSHMessage.KeyExchangeECDHReplyMessage) -> Void
+    ) throws {
+        let allocator = ByteBufferAllocator()
+        let loop = EmbeddedEventLoop()
+        var clientConfiguration = SSHClientConfiguration(
+            userAuthDelegate: ExplodingAuthDelegate(),
+            serverAuthDelegate: delegate
+        )
+        clientConfiguration.preferredHostKeyAlgorithms = clientPreferred
+        var serverConfiguration = SSHServerConfiguration(
+            hostKeys: [hostKey],
+            userAuthDelegate: DenyAllServerAuthDelegate()
+        )
+        serverConfiguration.hostCertificates = hostCertificates
+        var client = SSHKeyExchangeStateMachine(
+            allocator: allocator,
+            loop: loop,
+            role: .client(clientConfiguration),
+            remoteVersion: Constants.version,
+            protectionSchemes: [AES256GCMOpenSSHTransportProtection.self],
+            previousSessionIdentifier: nil
+        )
+        var server = SSHKeyExchangeStateMachine(
+            allocator: allocator,
+            loop: loop,
+            role: .server(serverConfiguration),
+            remoteVersion: Constants.version,
+            protectionSchemes: [AES256GCMOpenSSHTransportProtection.self],
+            previousSessionIdentifier: nil
+        )
+
+        let serverMessage = server.createKeyExchangeMessage()
+        let clientMessage = client.createKeyExchangeMessage()
+        server.send(keyExchange: serverMessage)
+        client.send(keyExchange: clientMessage)
+        try self.assertGeneratesNoMessage(server.handle(keyExchange: clientMessage))
+        let ecdhInit = try assertGeneratesECDHKeyExchangeInit(client.handle(keyExchange: serverMessage))
+        client.send(keyExchangeInit: ecdhInit)
+        var ecdhReply = try assertGeneratesECDHKeyExchangeReplyAndNewKeys(server.handle(keyExchangeInit: ecdhInit))
+        XCTAssertNoThrow(try server.send(keyExchangeReply: ecdhReply))
+        tamper(&ecdhReply)
+        _ = try client.handle(keyExchangeReply: ecdhReply)
+    }
+
+    func testClientRefusesAPlainHostKeyWhenACertificateWasNegotiatedAndTheReverse() throws {
+        // As OpenSSH's kex_verify_host_key: the key must be of the negotiated type, so a plain key never
+        // stands in for a certificate, nor a certificate for a plain key, and the delegate is never asked.
+        let hostKey = NIOSSHPrivateKey(ed25519Key: .init())
+        let cert = try makeTestHostCertificate(
+            hostKey: hostKey,
+            ca: Curve25519.Signing.PrivateKey(),
+            principals: ["host.example"]
+        )
+        let certificatePreferred: [Substring] = ["ssh-ed25519-cert-v01@openssh.com", "ssh-ed25519"]
+
+        let plainForCertificate = EndToEndTests.RecordingHostKeyDelegate()
+        XCTAssertThrowsError(
+            try self.clientHandlingReply(
+                clientPreferred: certificatePreferred,
+                hostKey: hostKey,
+                hostCertificates: [cert],
+                delegate: plainForCertificate,
+                tamper: { $0.hostKey = hostKey.publicKey }
+            )
+        ) { error in
+            XCTAssertEqual((error as? NIOSSHError)?.type, .invalidHostKeyForKeyExchange)
+        }
+        XCTAssertEqual(plainForCertificate.hostKeys.count, 0)
+
+        let certificateForPlain = EndToEndTests.RecordingHostKeyDelegate()
+        XCTAssertThrowsError(
+            try self.clientHandlingReply(
+                clientPreferred: nil,
+                hostKey: hostKey,
+                hostCertificates: [cert],
+                delegate: certificateForPlain,
+                tamper: { $0.hostKey = NIOSSHPublicKey(cert) }
+            )
+        ) { error in
+            XCTAssertEqual((error as? NIOSSHError)?.type, .invalidHostKeyForKeyExchange)
+        }
+        XCTAssertEqual(certificateForPlain.hostKeys.count, 0)
+    }
+
+    func testClientRefusesAnExchangeNotSignedByTheCertifiedKey() throws {
+        // The exchange hash is checked with the key inside the certificate: a valid certificate for another
+        // key, from the same CA, does not verify a signature the server's own key made.
+        let hostKey = NIOSSHPrivateKey(ed25519Key: .init())
+        let ca = Curve25519.Signing.PrivateKey()
+        let cert = try makeTestHostCertificate(hostKey: hostKey, ca: ca, principals: ["host.example"])
+        let otherCert = try makeTestHostCertificate(
+            hostKey: NIOSSHPrivateKey(ed25519Key: .init()),
+            ca: ca,
+            principals: ["host.example"]
+        )
+        let recorder = EndToEndTests.RecordingHostKeyDelegate()
+        XCTAssertThrowsError(
+            try self.clientHandlingReply(
+                clientPreferred: ["ssh-ed25519-cert-v01@openssh.com", "ssh-ed25519"],
+                hostKey: hostKey,
+                hostCertificates: [cert],
+                delegate: recorder,
+                tamper: { $0.hostKey = NIOSSHPublicKey(otherCert) }
+            )
+        ) { error in
+            XCTAssertEqual((error as? NIOSSHError)?.type, .invalidExchangeHashSignature)
+        }
+        XCTAssertEqual(recorder.hostKeys.count, 0)
     }
 
     func testKeyExchangeClientRejectsHostKeySynchronously() throws {

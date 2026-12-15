@@ -187,6 +187,33 @@ final class SSHMessagesTests: XCTestCase {
         try self.assertCorrectlyManagesPartialRead(message)
     }
 
+    func testKeyExchangeReplyRefusesTrailingBytesInTheHostKeyOrSignature() throws {
+        // As OpenSSH's kex reply readers: the host key and the signature are each the whole of their string.
+        let key = NIOSSHPrivateKey(ed25519Key: .init())
+        var digest = SHA256()
+        digest.update(data: [24])
+        var hostKey = ByteBufferAllocator().buffer(capacity: 64)
+        hostKey.writeSSHHostKey(key.publicKey)
+        var signature = ByteBufferAllocator().buffer(capacity: 128)
+        signature.writeSSHSignature(try key.sign(digest: digest.finalize()))
+        func reply(hostKeyTail: [UInt8], signatureTail: [UInt8]) -> ByteBuffer {
+            ByteBuffer(
+                bytes: [SSHMessage.KeyExchangeECDHReplyMessage.id]
+                    + WireBytes.string(Array(hostKey.readableBytesView) + hostKeyTail) + WireBytes.string([42])
+                    + WireBytes.string(Array(signature.readableBytesView) + signatureTail)
+            )
+        }
+
+        var whole = reply(hostKeyTail: [], signatureTail: [])
+        XCTAssertNotNil(try whole.readSSHMessage())
+        for (hostKeyTail, signatureTail) in [([UInt8(0)], [UInt8]()), ([], [0])] {
+            var buffer = reply(hostKeyTail: hostKeyTail, signatureTail: signatureTail)
+            XCTAssertThrowsError(try buffer.readSSHMessage()) { error in
+                XCTAssertEqual((error as? NIOSSHError)?.type, .invalidSSHMessage)
+            }
+        }
+    }
+
     func testNewKeys() throws {
         var buffer = ByteBufferAllocator().buffer(capacity: 100)
         let message = SSHMessage.newKeys

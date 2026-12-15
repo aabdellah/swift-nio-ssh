@@ -732,10 +732,12 @@ class EndToEndTests: XCTestCase {
         // safe no-op: it must not crash, must not initiate a rekey, and must
         // fail any supplied promise with ioOnClosedChannel.
         let unattached = NIOSSHHandler(
-            role: .client(SSHClientConfiguration(
-                userAuthDelegate: TestHarness().clientAuthDelegate,
-                serverAuthDelegate: AcceptAllHostKeysDelegate()
-            )),
+            role: .client(
+                SSHClientConfiguration(
+                    userAuthDelegate: TestHarness().clientAuthDelegate,
+                    serverAuthDelegate: AcceptAllHostKeysDelegate()
+                )
+            ),
             allocator: self.channel.client.allocator,
             inboundChildChannelInitializer: nil
         )
@@ -988,8 +990,10 @@ class EndToEndTests: XCTestCase {
         let baseline = self.channel.clientSSHHandler!.rekeyInitiationCount
         XCTAssertNoThrow(try self.channel.clientSSHHandler!._rekey())
         XCTAssertGreaterThan(
-            self.channel.clientSSHHandler!.rekeyInitiationCount, baseline,
-            "the connection must be mid-rekey before we write")
+            self.channel.clientSSHHandler!.rekeyInitiationCount,
+            baseline,
+            "the connection must be mid-rekey before we write"
+        )
 
         // Write channel data *inside* the rekey window.
         var payload = clientChannel.allocator.buffer(capacity: 17)
@@ -1002,13 +1006,17 @@ class EndToEndTests: XCTestCase {
         promise.futureResult.whenSuccess { succeeded.value = true }
         promise.futureResult.whenFailure { _ in failed.value = true }
         clientChannel.writeAndFlush(
-            SSHChannelData(type: .channel, data: .byteBuffer(payload)), promise: promise)
+            SSHChannelData(type: .channel, data: .byteBuffer(payload)),
+            promise: promise
+        )
 
         // The write must be held pending — neither rejected (the bug) nor delivered yet.
         self.channel.run()
         XCTAssertFalse(failed.value, "a write during the rekey window must not be rejected")
         XCTAssertFalse(
-            succeeded.value, "a write during the rekey window must not complete before the window closes")
+            succeeded.value,
+            "a write during the rekey window must not complete before the window closes"
+        )
 
         // Completing the rekey replays the buffered write: it succeeds, the bytes
         // arrive intact, and the connection survives.
@@ -1017,8 +1025,10 @@ class EndToEndTests: XCTestCase {
         XCTAssertFalse(failed.value, "the buffered write must not fail")
         XCTAssertEqual(self.channel.activeServerChannels.count, 1, "the connection must survive the rekey")
         XCTAssertEqual(
-            accumulator.received, expected,
-            "every byte written during the rekey window must arrive intact")
+            accumulator.received,
+            expected,
+            "every byte written during the rekey window must arrive intact"
+        )
     }
 
     func testDelayedHostKeyValidation() throws {
@@ -1141,6 +1151,31 @@ class EndToEndTests: XCTestCase {
             XCTAssertEqual((error as? NIOSSHError)?.type, .invalidCertificateSignature)
         }
         XCTAssertEqual(recorder.hostKeys.count, 0)
+    }
+
+    func testRekeyPresentsTheHostCertificateAgainAndChecksItTheSameWay() throws {
+        // As OpenSSH, which runs the full host-key check on every exchange (sshconnect.c 1497-1566): a
+        // re-exchange reads the certificate again, verifies its CA signature, and asks the delegate again.
+        let hostKey = NIOSSHPrivateKey(ed25519Key: .init())
+        let cert = try makeTestHostCertificate(
+            hostKey: hostKey,
+            ca: Curve25519.Signing.PrivateKey(),
+            principals: ["host.example"]
+        )
+        let recorder = RecordingHostKeyDelegate()
+        var harness = TestHarness()
+        harness.serverHostKeys = [hostKey]
+        harness.serverHostCertificates = [cert]
+        harness.clientPreferredHostKeyAlgorithms = ["ssh-ed25519-cert-v01@openssh.com", "ssh-ed25519"]
+        harness.clientServerAuthDelegate = recorder
+
+        XCTAssertNoThrow(try self.channel.configureWithHarness(harness))
+        XCTAssertNoThrow(try self.channel.activate())
+        XCTAssertNoThrow(try self.channel.interactInMemory())
+        XCTAssertNoThrow(try self.channel.clientSSHHandler!._rekey())
+        XCTAssertNoThrow(try self.channel.interactInMemory())
+
+        XCTAssertEqual(recorder.hostKeys, [NIOSSHPublicKey(cert), NIOSSHPublicKey(cert)])
     }
 
     func testHostKeyRejection() throws {
