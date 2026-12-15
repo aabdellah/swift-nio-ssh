@@ -32,6 +32,18 @@ private final class ErrorRecordingHandler: ChannelInboundHandler {
     }
 }
 
+/// Counts the `channelInactive` events that reach it, and passes each on.
+private final class InactiveCountingHandler: ChannelInboundHandler {
+    typealias InboundIn = Any
+
+    private(set) var inactiveCount = 0
+
+    func channelInactive(context: ChannelHandlerContext) {
+        self.inactiveCount += 1
+        context.fireChannelInactive()
+    }
+}
+
 class SSHHandlerTests: XCTestCase {
     func testHandlerInitializationOnAdd() throws {
         let allocator = ByteBufferAllocator()
@@ -121,5 +133,48 @@ class SSHHandlerTests: XCTestCase {
         // Check that an error was propagated and the channel is no longer active.
         XCTAssertFalse(recorder.errors.isEmpty)
         XCTAssertFalse(channel.isActive)
+    }
+
+    func testChannelInactiveReachesTheNextHandlerOnce() throws {
+        let handler = NIOSSHHandler(
+            role: .client(
+                .init(userAuthDelegate: InfinitePasswordDelegate(), serverAuthDelegate: AcceptAllHostKeysDelegate())
+            ),
+            allocator: ByteBufferAllocator(),
+            inboundChildChannelInitializer: nil
+        )
+        let counter = InactiveCountingHandler()
+        let channel = EmbeddedChannel()
+        try channel.pipeline.syncOperations.addHandlers([handler, counter])
+        _ = try channel.connect(to: .init(unixDomainSocketPath: "/foo"))
+        XCTAssertEqual(counter.inactiveCount, 0)
+
+        XCTAssertNoThrow(try channel.close().wait())
+        XCTAssertEqual(counter.inactiveCount, 1)
+
+        // A second close finds the channel closed and sends nothing further.
+        XCTAssertThrowsError(try channel.close().wait())
+        XCTAssertEqual(counter.inactiveCount, 1)
+    }
+
+    func testChannelInactiveReachesTheNextHandlerOnceAfterTheHandlerFailed() throws {
+        let handler = NIOSSHHandler(
+            role: .client(
+                .init(userAuthDelegate: InfinitePasswordDelegate(), serverAuthDelegate: AcceptAllHostKeysDelegate())
+            ),
+            allocator: ByteBufferAllocator(),
+            inboundChildChannelInitializer: nil
+        )
+        let recorder = ErrorRecordingHandler()
+        let counter = InactiveCountingHandler()
+        let channel = EmbeddedChannel()
+        try channel.pipeline.syncOperations.addHandlers([handler, recorder, counter])
+        _ = try channel.connect(to: .init(unixDomainSocketPath: "/foo"))
+
+        // An SSH 1 peer is refused: the handler fails, the recorder closes the connection.
+        XCTAssertNoThrow(try channel.writeInbound(channel.allocator.buffer(string: "SSH-1.5-Peer\r\n")))
+        XCTAssertEqual(recorder.errors.count, 1)
+        XCTAssertFalse(channel.isActive)
+        XCTAssertEqual(counter.inactiveCount, 1)
     }
 }

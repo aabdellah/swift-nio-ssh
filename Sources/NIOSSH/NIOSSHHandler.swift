@@ -211,6 +211,7 @@ extension NIOSSHHandler: ChannelDuplexHandler {
         self.failPendingRekeyCompletions(ChannelError.eof)
         self.failBufferedOutboundChannelMessages(ChannelError.eof)
         self.multiplexer?.parentChannelInactive()
+        context.fireChannelInactive()
     }
 
     public func channelRead(context: ChannelHandlerContext, data: NIOAny) {

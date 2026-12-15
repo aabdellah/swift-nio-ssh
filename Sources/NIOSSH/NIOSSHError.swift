@@ -32,6 +32,12 @@ public struct NIOSSHError: Error {
     /// `channelSetupRejected`, nil for every other error. The peer's free text stays in the
     /// diagnostics, which are for logs only.
     public private(set) var channelSetupRejectedReasonCode: UInt32? = nil
+
+    /// Which algorithm list had no entry in common with the peer's, and the peer's offer for it, when
+    /// `type` is `keyExchangeNegotiationFailure` for that reason; nil for every other error. The offer
+    /// is the peer's own text: it is kept out of the diagnostics and `description`, bounded, and left
+    /// to the caller to escape before it shows it.
+    public private(set) var negotiationFailure: NegotiationFailure? = nil
 }
 
 // MARK: - Internal helper functions for error construction.
@@ -99,6 +105,16 @@ extension NIOSSHError {
         type: .keyExchangeNegotiationFailure,
         diagnostics: nil
     )
+
+    @inline(never)
+    internal static func noMatchingAlgorithm(
+        _ kind: NegotiationFailure.Kind,
+        peerOffer: [Substring]
+    ) -> NIOSSHError {
+        var error = NIOSSHError(type: .keyExchangeNegotiationFailure, diagnostics: nil)
+        error.negotiationFailure = NegotiationFailure(kind: kind, peerOffer: peerOffer)
+        return error
+    }
 
     @inline(never)
     internal static func unsupportedVersion(_ version: String) -> NIOSSHError {
@@ -188,6 +204,80 @@ extension NIOSSHError {
     @inline(never)
     internal static func rsaOperationFailed(operation: StaticString, code: Int?) -> NIOSSHError {
         NIOSSHError(type: .rsaOperationFailed, diagnostics: "\(operation)\(code.map { " code \($0)" } ?? "")")
+    }
+}
+
+// MARK: - Definition of NIOSSHError.NegotiationFailure
+
+extension NIOSSHError {
+    /// A key exchange that failed because one algorithm list had no entry in common with the peer's.
+    public struct NegotiationFailure: Hashable, Sendable {
+        /// The algorithm list that had no common entry.
+        public struct Kind: Hashable, Sendable, CustomStringConvertible {
+            private enum Base: Hashable, Sendable {
+                case keyExchange
+                case hostKey
+                case cipher
+                case mac
+            }
+
+            private var base: Base
+
+            private init(_ base: Base) {
+                self.base = base
+            }
+
+            /// No key exchange method in common.
+            public static let keyExchange: Kind = .init(.keyExchange)
+
+            /// A key exchange method in common, but no host key algorithm.
+            public static let hostKey: Kind = .init(.hostKey)
+
+            /// No cipher in common, in either direction.
+            public static let cipher: Kind = .init(.cipher)
+
+            /// No MAC in common, in either direction.
+            public static let mac: Kind = .init(.mac)
+
+            public var description: String {
+                String(describing: self.base)
+            }
+        }
+
+        /// The most names `peerOffer` keeps.
+        public static let maximumNames = 64
+
+        /// The longest name, in UTF-8 bytes, `peerOffer` keeps (RFC 4251 section 6 caps a name at 64).
+        public static let maximumNameLength = 64
+
+        /// The algorithm list that had no common entry.
+        public var kind: Kind
+
+        /// The peer's names for that list, in its order, at most `maximumNames` of them. A name longer
+        /// than `maximumNameLength` is left out. The peer chose these bytes: escape them before showing them.
+        public var peerOffer: [String]
+
+        /// Whether `peerOffer` left out any of the peer's names.
+        public var peerOfferTruncated: Bool
+
+        internal init(kind: Kind, peerOffer: [Substring]) {
+            var names: [String] = []
+            var truncated = false
+            for name in peerOffer {
+                guard names.count < Self.maximumNames else {
+                    truncated = true
+                    break
+                }
+                guard name.utf8.count <= Self.maximumNameLength else {
+                    truncated = true
+                    continue
+                }
+                names.append(String(name))
+            }
+            self.kind = kind
+            self.peerOffer = names
+            self.peerOfferTruncated = truncated
+        }
     }
 }
 
