@@ -1138,7 +1138,7 @@ class EndToEndTests: XCTestCase {
         XCTAssertNoThrow(try self.channel.client.pipeline.syncOperations.addHandler(errorCatcher))
         XCTAssertNoThrow(try self.channel.activate())
         XCTAssertThrowsError(try self.channel.interactInMemory()) { error in
-            XCTAssertEqual((error as? NIOSSHError)?.type, .invalidCertificate)
+            XCTAssertEqual((error as? NIOSSHError)?.type, .invalidCertificateSignature)
         }
         XCTAssertEqual(recorder.hostKeys.count, 0)
     }

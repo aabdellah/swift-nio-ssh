@@ -699,15 +699,45 @@ final class CertifiedKeyTests: XCTestCase {
 
         let badSignature = try self.tampered(Fixtures.ed25519HostForever, offsetFromEnd: 1)
         XCTAssertThrowsError(try NIOSSHPublicKey(openSSHPublicKey: badSignature)) { error in
-            XCTAssertEqual((error as? NIOSSHError)?.type, .invalidCertificate)
+            XCTAssertEqual((error as? NIOSSHError)?.type, .invalidCertificateSignature)
         }
         let badSignedField = try self.tampered(Fixtures.ed25519HostForever, marker: "forever")
         XCTAssertThrowsError(try NIOSSHPublicKey(openSSHPublicKey: badSignedField)) { error in
-            XCTAssertEqual((error as? NIOSSHError)?.type, .invalidCertificate)
+            XCTAssertEqual((error as? NIOSSHError)?.type, .invalidCertificateSignature)
         }
         let badP384Signature = try self.tampered(Fixtures.p384Host, offsetFromEnd: 2)
         XCTAssertThrowsError(try NIOSSHPublicKey(openSSHPublicKey: badP384Signature)) { error in
-            XCTAssertEqual((error as? NIOSSHError)?.type, .invalidCertificate)
+            XCTAssertEqual((error as? NIOSSHError)?.type, .invalidCertificateSignature)
+        }
+    }
+
+    func testParsingNamesTheUnreadableAlgorithmOfACertificateSigningKey() throws {
+        // A CA key this library cannot read (a security-key CA) ends the parse with unknownPublicKey, which
+        // names the algorithm so a client can say which one it refused.
+        func string(_ bytes: [UInt8]) -> [UInt8] {
+            var length = UInt32(bytes.count).bigEndian
+            return withUnsafeBytes(of: &length) { Array($0) } + bytes
+        }
+        func integer<I: FixedWidthInteger>(_ value: I) -> [UInt8] {
+            var big = value.bigEndian
+            return withUnsafeBytes(of: &big) { Array($0) }
+        }
+        let caKey =
+            string(Array("sk-ssh-ed25519@openssh.com".utf8)) + string(Array(repeating: 9, count: 32))
+            + string(Array("ssh:".utf8))
+        var blob = string(Array("ssh-ed25519-cert-v01@openssh.com".utf8))
+        blob += string(Array(repeating: 7, count: 32))
+        blob += string(Array(Curve25519.Signing.PrivateKey().publicKey.rawRepresentation))
+        blob += integer(UInt64(1)) + integer(UInt32(2)) + string(Array("sk-ca".utf8))
+        blob += string(string(Array("host.example".utf8)))
+        blob += integer(UInt64(0)) + integer(UInt64.max)
+        blob += string([]) + string([]) + string([])
+        blob += string(caKey)
+        blob += string(string(Array("sk-ssh-ed25519@openssh.com".utf8)) + string(Array(repeating: 1, count: 64)))
+        let line = "ssh-ed25519-cert-v01@openssh.com \(Data(blob).base64EncodedString())"
+        XCTAssertThrowsError(try NIOSSHPublicKey(openSSHPublicKey: line)) { error in
+            XCTAssertEqual((error as? NIOSSHError)?.type, .unknownPublicKey)
+            XCTAssertEqual((error as? NIOSSHError)?.unknownAlgorithm, "sk-ssh-ed25519@openssh.com")
         }
     }
 

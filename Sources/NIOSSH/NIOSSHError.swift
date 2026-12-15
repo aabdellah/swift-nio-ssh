@@ -38,6 +38,11 @@ public struct NIOSSHError: Error {
     /// is the peer's own text: it is kept out of the diagnostics and `description`, bounded, and left
     /// to the caller to escape before it shows it.
     public private(set) var negotiationFailure: NegotiationFailure? = nil
+
+    /// The key or signature algorithm name the peer sent that this library cannot read, when `type` is
+    /// `unknownPublicKey`; nil for every other error. It is the peer's own text, cut to 64 bytes: the
+    /// caller escapes it before it shows it.
+    public private(set) var unknownAlgorithm: String? = nil
 }
 
 // MARK: - Internal helper functions for error construction.
@@ -76,7 +81,9 @@ extension NIOSSHError {
 
     @inline(never)
     internal static func unknownPublicKey(algorithm: String) -> NIOSSHError {
-        NIOSSHError(type: .unknownPublicKey, diagnostics: algorithm)
+        var error = NIOSSHError(type: .unknownPublicKey, diagnostics: algorithm)
+        error.unknownAlgorithm = String(decoding: algorithm.utf8.prefix(64), as: UTF8.self)
+        return error
     }
 
     @inline(never)
@@ -186,6 +193,12 @@ extension NIOSSHError {
     internal static func invalidCertificate(diagnostics: String) -> NIOSSHError {
         NIOSSHError(type: .invalidCertificate, diagnostics: diagnostics)
     }
+
+    /// OpenSSH's SSH_ERR_SIGNATURE_INVALID from cert_parse: the CA signature does not verify.
+    internal static let invalidCertificateSignature = NIOSSHError(
+        type: .invalidCertificateSignature,
+        diagnostics: "incorrect signature"
+    )
 
     /// An RSA modulus outside the accepted range. The diagnostics carry only the bit count, never key bytes.
     @inline(never)
@@ -326,6 +339,7 @@ extension NIOSSHError {
             case invalidHostKeyForKeyExchange
             case invalidOpenSSHPublicKey
             case invalidCertificate
+            case invalidCertificateSignature
             case rsaKeySizeOutOfRange
             case invalidRSAKey
             case rsaOperationFailed
@@ -429,6 +443,9 @@ extension NIOSSHError {
 
         /// A certificate failed validation.
         public static let invalidCertificate: ErrorType = .init(.invalidCertificate)
+
+        /// A certificate's CA signature does not verify over the certificate as sent.
+        public static let invalidCertificateSignature: ErrorType = .init(.invalidCertificateSignature)
 
         /// An RSA key's modulus is below the 2048-bit floor or above the 16384-bit ceiling.
         public static let rsaKeySizeOutOfRange: ErrorType = .init(.rsaKeySizeOutOfRange)

@@ -690,7 +690,7 @@ extension ByteBuffer {
             }
             signed.writeImmutableBuffer(signedSlice)
             guard signatureKey.isValidSignature(signature, for: signed) else {
-                throw NIOSSHError.invalidCertificate(diagnostics: "incorrect signature")
+                throw NIOSSHError.invalidCertificateSignature
             }
 
             return try NIOSSHCertifiedPublicKey(
