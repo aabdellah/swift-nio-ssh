@@ -267,6 +267,24 @@ final class ExpectPublicKeyAuth: NIOSSHServerUserAuthenticationDelegate {
     }
 }
 
+/// Closes its own channel from inside `requestReceived`, before it answers, as a server that gives up on a
+/// client does. NIO runs that close on the spot, inside the handler's inbound processing.
+final class CloseInsideRequestServerAuth: NIOSSHServerUserAuthenticationDelegate {
+    var channel: Channel?
+    private(set) var requests = 0
+
+    let supportedAuthenticationMethods: NIOSSHAvailableUserAuthenticationMethods = .all
+
+    func requestReceived(
+        request: NIOSSHUserAuthenticationRequest,
+        responsePromise: EventLoopPromise<NIOSSHUserAuthenticationOutcome>
+    ) {
+        self.requests += 1
+        self.channel?.close(promise: nil)
+        responsePromise.succeed(.failure)
+    }
+}
+
 class EndToEndTests: XCTestCase {
     var channel: BackToBackEmbeddedChannel!
 
@@ -1483,6 +1501,23 @@ class EndToEndTests: XCTestCase {
     /// Closing the connection while an external signer is still working cancels its task. A packet that
     /// arrived during the sign stays unprocessed: nothing reaches the pipeline before the connection's end.
     /// (That the late signature is dropped is proven at the state machine, where it can be observed.)
+    /// A server's auth delegate may close the connection inside `requestReceived`. The close runs while the
+    /// handler is still processing that request, and the connection ends without touching the state machine
+    /// a second time (an overlapping access traps).
+    func testAServerDelegateClosingInsideAnAuthRequestEndsTheConnection() throws {
+        let serverAuth = CloseInsideRequestServerAuth()
+        var harness = TestHarness()
+        harness.serverAuthDelegate = serverAuth
+
+        XCTAssertNoThrow(try self.channel.configureWithHarness(harness))
+        serverAuth.channel = self.channel.server
+        XCTAssertNoThrow(try self.channel.activate())
+        XCTAssertNoThrow(try self.channel.interactInMemory())
+
+        XCTAssertEqual(serverAuth.requests, 1)
+        XCTAssertFalse(self.channel.server.isActive)
+    }
+
     func testClosingWhileASignIsPendingCancelsTheSignerAndProcessesNothingBuffered() throws {
         let key = NIOSSHPrivateKey(ed25519Key: .init())
         let finished = self.expectation(description: "signer finished")
