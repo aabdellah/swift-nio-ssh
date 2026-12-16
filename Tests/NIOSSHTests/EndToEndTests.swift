@@ -2270,4 +2270,31 @@ class EndToEndTests: XCTestCase {
         XCTAssertEqual(ends.log, ["disconnect", "inactive"])
         XCTAssertFalse(self.channel.client.isActive)
     }
+
+    /// After this side wrote its own DISCONNECT (the server's MaxAuthTries road, which does not close), a
+    /// call writes no second DISCONNECT and closes the channel.
+    func testDisconnectAfterOwnDisconnectClosesWithoutASecondOne() throws {
+        var harness = TestHarness()
+        harness.serverAuthDelegate = DenyAllServerAuthDelegate()
+        harness.serverMaxAuthAttempts = 1
+        let events = UserEventExpecter()
+        let outbound = OutboundEventRecorder()
+
+        XCTAssertNoThrow(try self.channel.configureWithHarness(harness))
+        XCTAssertNoThrow(try self.channel.client.pipeline.syncOperations.addHandler(events))
+        XCTAssertNoThrow(try self.channel.server.pipeline.syncOperations.addHandler(outbound, position: .first))
+        XCTAssertNoThrow(try self.channel.activate())
+        _ = try? self.channel.interactInMemory()
+        let disconnects = events.userEvents.compactMap { $0 as? NIOSSHRemoteDisconnect }
+        XCTAssertEqual(
+            disconnects,
+            [NIOSSHRemoteDisconnect(reason: 11, description: "Too many authentication failures")]
+        )
+        XCTAssertTrue(self.channel.server.isActive)
+
+        let mark = outbound.log.count
+        self.channel.serverSSHHandler!.disconnect(reason: 11, description: "again")
+        XCTAssertEqual(Array(outbound.log[mark...]), ["close"])
+        XCTAssertFalse(self.channel.server.isActive)
+    }
 }
