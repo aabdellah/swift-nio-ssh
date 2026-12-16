@@ -233,6 +233,9 @@ extension NIOSSHHandler: ChannelDuplexHandler {
     }
 
     public func channelInactive(context: ChannelHandlerContext) {
+        // The peer closed (no close of this side ended the connection first) while a pending answer held up
+        // inbound processing: what it sent before closing is still buffered, and may hold its DISCONNECT.
+        let peerClosedWhileProcessingWaited = !self.connectionEnded && self.keyExchangeFutureInFlight
         // `connectionEnded` is set first, so a sign cancelled below does not resume the inbound pump on a dead
         // connection, and the pump processes nothing more. When a delegate closed the channel inside an
         // inbound message's processing, the whole teardown waits until that processing returns
@@ -242,7 +245,19 @@ extension NIOSSHHandler: ChannelDuplexHandler {
             self.teardownAfterProcessing = true
             return
         }
+        if peerClosedWhileProcessingWaited {
+            self.deliverBufferedDisconnect(context: context)
+        }
         self.tearDown(context: context)
+    }
+
+    /// Lets the peer's buffered DISCONNECT reach the pipeline once, before the end. The pending sign is cancelled
+    /// first, so nothing can be signed or written any more; then the buffered packets are read for a DISCONNECT
+    /// only, and it takes the road every DISCONNECT the pump reads takes. Nothing is written here.
+    private func deliverBufferedDisconnect(context: ChannelHandlerContext) {
+        self.cancelPendingUserAuthSign()
+        guard let message = self.stateMachine.takeBufferedDisconnect() else { return }
+        try? self.processInboundMessageResult(.disconnect(message), context: context)
     }
 
     public func channelUnregistered(context: ChannelHandlerContext) {
@@ -1033,6 +1048,13 @@ extension NIOSSHHandler {
         return String(scalars)
     }
 
+    // This function is for testing purposes only: writes `message` past the state machine's checks.
+    internal func _writeUnchecked(_ message: SSHMessage) throws {
+        var buffer = self.context!.channel.allocator.buffer(capacity: 0)
+        try self.stateMachine._testOnlySerializeUnchecked(message, to: &buffer)
+        self.context!.writeAndFlush(self.wrapOutboundOut(buffer), promise: nil)
+    }
+
     // This function is for testing purposes only.
     internal func _disconnect() throws {
         // As this is test-only there are a bunch of preconditions in here, we don't really mind if we hit them in testing.
@@ -1080,7 +1102,13 @@ extension NIOSSHHandler: SSHMultiplexerDelegate {
     }
 }
 
-/// The peer sent `SSH_MSG_DISCONNECT`. Fired inbound before the connection closes.
+/// The peer sent `SSH_MSG_DISCONNECT`. Fired inbound before the connection closes, once.
+///
+/// It also fires when the peer closes while this side waits on a pending answer (a host key check, an offer, a
+/// sign, a keyboard-interactive reply, a server's login decision) and the DISCONNECT is still buffered behind it.
+/// It does not when the DISCONNECT follows the peer's NEWKEYS that this side has not taken yet (the first key
+/// exchange or a rekey while the host key check waits), or when an earlier buffered packet does not decrypt or
+/// parse (including one compressed after a USERAUTH_SUCCESS that is never acted on); the end is then a plain close.
 ///
 /// `description` is the peer's text, untrusted: escape it before showing it.
 public struct NIOSSHRemoteDisconnect: Hashable, Sendable {
