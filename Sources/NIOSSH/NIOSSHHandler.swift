@@ -233,6 +233,9 @@ extension NIOSSHHandler: ChannelDuplexHandler {
     }
 
     public func channelInactive(context: ChannelHandlerContext) {
+        // The peer closed (no close of this side ended the connection first) while a pending answer held up
+        // inbound processing: what it sent before closing is still buffered, and may hold its DISCONNECT.
+        let peerClosedWhileProcessingWaited = !self.connectionEnded && self.keyExchangeFutureInFlight
         // `connectionEnded` is set first, so a sign cancelled below does not resume the inbound pump on a dead
         // connection, and the pump processes nothing more. When a delegate closed the channel inside an
         // inbound message's processing, the whole teardown waits until that processing returns
@@ -242,7 +245,19 @@ extension NIOSSHHandler: ChannelDuplexHandler {
             self.teardownAfterProcessing = true
             return
         }
+        if peerClosedWhileProcessingWaited {
+            self.deliverBufferedDisconnect(context: context)
+        }
         self.tearDown(context: context)
+    }
+
+    /// Lets the peer's buffered DISCONNECT reach the pipeline once, before the end. The pending sign is cancelled
+    /// first, so nothing can be signed or written any more; then the buffered packets are read for a DISCONNECT
+    /// only, and it takes the road every DISCONNECT the pump reads takes. Nothing is written here.
+    private func deliverBufferedDisconnect(context: ChannelHandlerContext) {
+        self.cancelPendingUserAuthSign()
+        guard let message = self.stateMachine.takeBufferedDisconnect() else { return }
+        try? self.processInboundMessageResult(.disconnect(message), context: context)
     }
 
     public func channelUnregistered(context: ChannelHandlerContext) {

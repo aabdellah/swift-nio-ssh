@@ -99,6 +99,77 @@ struct SSHConnectionStateMachine {
             }
         }
 
+        /// The first DISCONNECT among the packets still buffered, read in order with the current keys. Every
+        /// other message is dropped without running it. The read stops, finding nothing, at NEWKEYS (what follows
+        /// is under keys this side has not taken), at an incomplete packet and at one that fails to decrypt or
+        /// parse. Finding one moves to `.receivedDisconnect`.
+        fileprivate mutating func takeBufferedDisconnect() -> SSHMessage.DisconnectMessage? {
+            switch self {
+            case .idle, .receivedDisconnect, .sentDisconnect:
+                return nil
+            case .sentVersion(var state):
+                let found = Self.firstBufferedDisconnect(&state.parser)
+                self = found == nil ? .sentVersion(state) : .receivedDisconnect(state.role)
+                return found
+            case .keyExchange(var state):
+                let found = Self.firstBufferedDisconnect(&state.parser)
+                self = found == nil ? .keyExchange(state) : .receivedDisconnect(state.role)
+                return found
+            case .sentNewKeys(var state):
+                let found = Self.firstBufferedDisconnect(&state.parser)
+                self = found == nil ? .sentNewKeys(state) : .receivedDisconnect(state.role)
+                return found
+            case .receivedNewKeys(var state):
+                let found = Self.firstBufferedDisconnect(&state.parser)
+                self = found == nil ? .receivedNewKeys(state) : .receivedDisconnect(state.role)
+                return found
+            case .userAuthentication(var state):
+                let found = Self.firstBufferedDisconnect(&state.parser)
+                self = found == nil ? .userAuthentication(state) : .receivedDisconnect(state.role)
+                return found
+            case .active(var state):
+                let found = Self.firstBufferedDisconnect(&state.parser)
+                self = found == nil ? .active(state) : .receivedDisconnect(state.role)
+                return found
+            case .receivedKexInitWhenActive(var state):
+                let found = Self.firstBufferedDisconnect(&state.parser)
+                self = found == nil ? .receivedKexInitWhenActive(state) : .receivedDisconnect(state.role)
+                return found
+            case .sentKexInitWhenActive(var state):
+                let found = Self.firstBufferedDisconnect(&state.parser)
+                self = found == nil ? .sentKexInitWhenActive(state) : .receivedDisconnect(state.role)
+                return found
+            case .rekeying(var state):
+                let found = Self.firstBufferedDisconnect(&state.parser)
+                self = found == nil ? .rekeying(state) : .receivedDisconnect(state.role)
+                return found
+            case .rekeyingReceivedNewKeysState(var state):
+                let found = Self.firstBufferedDisconnect(&state.parser)
+                self = found == nil ? .rekeyingReceivedNewKeysState(state) : .receivedDisconnect(state.role)
+                return found
+            case .rekeyingSentNewKeysState(var state):
+                let found = Self.firstBufferedDisconnect(&state.parser)
+                self = found == nil ? .rekeyingSentNewKeysState(state) : .receivedDisconnect(state.role)
+                return found
+            }
+        }
+
+        private static func firstBufferedDisconnect(
+            _ parser: inout SSHPacketParser
+        ) -> SSHMessage.DisconnectMessage? {
+            while let message = try? parser.nextPacket() {
+                switch message {
+                case .disconnect(let message):
+                    return message
+                case .newKeys:
+                    return nil
+                default:
+                    continue
+                }
+            }
+            return nil
+        }
+
         mutating func processInboundMessage(
             allocator: ByteBufferAllocator,
             loop: EventLoop
@@ -856,6 +927,13 @@ struct SSHConnectionStateMachine {
 
     mutating func bufferInboundData(_ data: inout ByteBuffer) {
         self.state.bufferInboundData(&data)
+    }
+
+    /// The peer closed while a pending answer held up inbound processing: the DISCONNECT it sent before closing,
+    /// if one is buffered and readable, so its reason still reaches the pipeline. Nothing else buffered has an
+    /// effect, and nothing is written.
+    mutating func takeBufferedDisconnect() -> SSHMessage.DisconnectMessage? {
+        self.state.takeBufferedDisconnect()
     }
 
     /// The connection closed: ends a user authentication query and hands back its pending sign, if any.
