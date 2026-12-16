@@ -85,6 +85,12 @@ public final class NIOSSHHandler {
     /// nothing: the packets buffered behind it are never processed.
     private var connectionEnded = false
 
+    /// True while the state machine processes one inbound message. A delegate it calls (a server's
+    /// `requestReceived`, a client's auth or host-key delegate) may close the channel on the spot, and
+    /// `channelInactive` then runs inside that access: it must not touch the state machine, so the pending
+    /// sign is taken out once the message's processing returns.
+    private var processingInboundMessage = false
+
     /// Connection-layer messages from child channels (channel data, EOF, window
     /// adjust, …) that arrived while a rekey was in flight. RFC 4253 §7.1 forbids
     /// sending anything but transport/KEX messages between a KEXINIT and the
@@ -212,10 +218,13 @@ extension NIOSSHHandler: ChannelDuplexHandler {
     public func channelInactive(context: ChannelHandlerContext) {
         // A user authentication sign still running is cancelled; its late result is dropped. Cancelling
         // settles its future at once, so it runs after the state machine is no longer being changed, and
-        // after `connectionEnded` is set, so it does not resume the inbound pump on a dead connection.
+        // after `connectionEnded` is set, so it does not resume the inbound pump on a dead connection. When a
+        // delegate closed the channel inside an inbound message's processing, the cancel waits until that
+        // processing returns (`drainBufferedInboundMessages`).
         self.connectionEnded = true
-        let pendingSign = self.stateMachine.takePendingUserAuthSign()
-        pendingSign?.cancel()
+        if !self.processingInboundMessage {
+            self.cancelPendingUserAuthSign()
+        }
         self.rekeyController?.scheduled?.cancel()
         self.rekeyController?.scheduled = nil
         self.failPendingRekeyCompletions(ChannelError.eof)
@@ -243,20 +252,41 @@ extension NIOSSHHandler: ChannelDuplexHandler {
         self.considerRekey(transferredBytes: inboundByteCount, context: context)
     }
 
+    /// Cancels a user authentication sign still running; its late result is dropped. Cancelling settles its
+    /// future at once, so it runs only while the state machine is not being changed.
+    private func cancelPendingUserAuthSign() {
+        let pendingSign = self.stateMachine.takePendingUserAuthSign()
+        pendingSign?.cancel()
+    }
+
     /// Process buffered inbound messages until the buffer is drained or an
     /// asynchronous key exchange suspends processing (`keyExchangeFutureInFlight`).
     /// Re-entered from the KEX future's completion to resume the remainder.
     private func drainBufferedInboundMessages(context: ChannelHandlerContext) {
         do {
-            while !self.keyExchangeFutureInFlight,
-                let result = try self.stateMachine.processInboundMessage(
-                    allocator: context.channel.allocator,
-                    loop: context.eventLoop
-                )
-            {
+            while !self.keyExchangeFutureInFlight {
+                self.processingInboundMessage = true
+                let next: SSHConnectionStateMachine.StateMachineInboundProcessResult?
+                do {
+                    defer { self.processingInboundMessage = false }
+                    next = try self.stateMachine.processInboundMessage(
+                        allocator: context.channel.allocator,
+                        loop: context.eventLoop
+                    )
+                }
+                // The connection ended inside that message's processing: its pending sign is cancelled now,
+                // and neither that message's result nor anything buffered behind it is processed.
+                if self.connectionEnded {
+                    self.cancelPendingUserAuthSign()
+                    break
+                }
+                guard let result = next else { break }
                 try self.processInboundMessageResult(result, context: context)
             }
         } catch {
+            if self.connectionEnded {
+                self.cancelPendingUserAuthSign()
+            }
             context.fireErrorCaught(error)
         }
 
