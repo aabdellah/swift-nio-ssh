@@ -226,13 +226,15 @@ final class OutboundEventRecorder: ChannelOutboundHandler {
 
     private(set) var log: [String] = []
 
-    /// When set, every write is recorded and failed here instead of passed on.
+    /// When set, every write is recorded and held instead of passed on, and fails at the next flush, as a
+    /// socket whose peer is gone fails it.
     var failWrites = false
+    private var heldWrites: [EventLoopPromise<Void>?] = []
 
     func write(context: ChannelHandlerContext, data: NIOAny, promise: EventLoopPromise<Void>?) {
         self.log.append("write")
         if self.failWrites {
-            promise?.fail(ChannelError.ioOnClosedChannel)
+            self.heldWrites.append(promise)
             return
         }
         context.write(data, promise: promise)
@@ -240,6 +242,9 @@ final class OutboundEventRecorder: ChannelOutboundHandler {
 
     func flush(context: ChannelHandlerContext) {
         self.log.append("flush")
+        let failing = self.heldWrites
+        self.heldWrites = []
+        for promise in failing { promise?.fail(ChannelError.ioOnClosedChannel) }
         context.flush()
     }
 
