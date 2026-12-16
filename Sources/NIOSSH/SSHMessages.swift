@@ -177,6 +177,16 @@ extension SSHMessage {
         var username: String
         var service: String
         var method: Method
+
+        /// For a publickey query (no signature) whose private half lives elsewhere: the signer to
+        /// call once the server answers PK_OK. Never written to the wire, and ignored by `==`.
+        var querySigner: QuerySigner? = nil
+
+        struct QuerySigner: Equatable {
+            var signer: any NIOSSHUserAuthenticationSigner
+
+            static func == (lhs: QuerySigner, rhs: QuerySigner) -> Bool { true }
+        }
     }
 
     struct UserAuthFailureMessage: Equatable {
@@ -206,6 +216,9 @@ extension SSHMessage {
         // SSH_MSG_USERAUTH_PK_OK
         static let id: UInt8 = 60
 
+        /// The algorithm name as the server sent it. RFC 4252 §7 says it echoes the request, so for
+        /// an RSA key it may be "rsa-sha2-256" or "rsa-sha2-512" rather than the key type.
+        var algorithm: String
         var key: NIOSSHPublicKey
     }
 
@@ -905,8 +918,8 @@ extension ByteBuffer {
                 return nil
             }
 
-            guard NIOSSHPublicKey.knownAlgorithms.contains(where: { $0.elementsEqual(publicKeyType.readableBytesView) })
-            else {
+            let algorithm = String(buffer: publicKeyType)
+            guard let family = NIOSSHPublicKey.keyTypeFamily(ofAlgorithmName: algorithm) else {
                 throw NIOSSHError.invalidSSHMessage(reason: "unsupported key type in PK_OK")
             }
 
@@ -914,12 +927,18 @@ extension ByteBuffer {
                 return nil
             }
 
-            // Validate consistency here.
-            guard publicKeyType.readableBytesView.elementsEqual(publicKey.keyPrefix) else {
+            // The algorithm name and the key blob must name the same key type, as OpenSSH checks
+            // with sshkey_type_from_name: an RSA key may be echoed under either SHA-2 name.
+            guard
+                family
+                    == NIOSSHPublicKey.keyTypeFamily(
+                        ofAlgorithmName: String(decoding: publicKey.keyPrefix, as: UTF8.self)
+                    )
+            else {
                 throw NIOSSHError.invalidSSHMessage(reason: "inconsistent key type")
             }
 
-            return .init(key: publicKey)
+            return .init(algorithm: algorithm, key: publicKey)
         }
     }
 
@@ -1688,7 +1707,7 @@ extension ByteBuffer {
 
     mutating func writeUserAuthPKOKMessage(_ message: SSHMessage.UserAuthPKOKMessage) -> Int {
         var writtenBytes = 0
-        writtenBytes += self.writeSSHString(message.key.keyPrefix)
+        writtenBytes += self.writeSSHString(message.algorithm.utf8)
         writtenBytes += self.writeCompositeSSHString { buffer in
             buffer.writeSSHHostKey(message.key)
         }

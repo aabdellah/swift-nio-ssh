@@ -111,6 +111,27 @@ extension AcceptsUserAuthMessages {
         }
     }
 
+    mutating func receiveUserAuthPKOK(
+        _ message: SSHMessage.UserAuthPKOKMessage
+    ) throws -> SSHConnectionStateMachine.StateMachineInboundProcessResult {
+        let result = try self.userAuthStateMachine.receiveUserAuthPKOK(message)
+
+        if let future = result {
+            return .possibleFutureMessage(
+                future.map {
+                    Self.transform($0)
+                }
+            )
+        } else {
+            return .noMessage
+        }
+    }
+
+    /// The connection closed: ends the query and hands back its pending sign, if any.
+    mutating func takePendingUserAuthSign() -> PendingUserAuthSign? {
+        self.userAuthStateMachine.takePendingSign()
+    }
+
     mutating func receiveUserAuthInfoRequest(
         _ message: SSHMessage.UserAuthInfoRequestMessage
     ) throws -> SSHConnectionStateMachine.StateMachineInboundProcessResult {

@@ -1476,7 +1476,9 @@ final class UserAuthenticationStateMachineTests: XCTestCase {
             expecting: .init(algorithm: String(decoding: probeKey.keyPrefix, as: UTF8.self), key: probeKey),
             stateMachine: &stateMachine
         )
-        stateMachine.sendUserAuthPKOK(.init(algorithm: String(decoding: probeKey.keyPrefix, as: UTF8.self), key: probeKey))
+        stateMachine.sendUserAuthPKOK(
+            .init(algorithm: String(decoding: probeKey.keyPrefix, as: UTF8.self), key: probeKey)
+        )
 
         // Budget is now exhausted: the next request — even another probe — disconnects.
         let disconnect = SSHMessage.DisconnectMessage(
@@ -1676,7 +1678,9 @@ extension UserAuthenticationStateMachineTests {
         }
         XCTAssertNoThrow(try self.beginAuthentication(stateMachine: &stateMachine))
         stateMachine.sendServiceRequest(.init(service: "ssh-userauth"))
-        let query = try XCTUnwrap(try XCTUnwrap(stateMachine.receiveServiceAccept(.init(service: "ssh-userauth"))).wait())
+        let query = try XCTUnwrap(
+            try XCTUnwrap(stateMachine.receiveServiceAccept(.init(service: "ssh-userauth"))).wait()
+        )
         stateMachine.sendUserAuthRequest(query)
         return (stateMachine, query)
     }
@@ -1706,7 +1710,10 @@ extension UserAuthenticationStateMachineTests {
         let delegate = SignerThenPasswordDelegate(publicKey: key.publicKey, signer: signer)
         var (stateMachine, _) = try self.sendSignerQuery(delegate, loop: group.next())
 
-        let failure = SSHMessage.UserAuthFailureMessage(authentications: ["publickey", "password"], partialSuccess: false)
+        let failure = SSHMessage.UserAuthFailureMessage(
+            authentications: ["publickey", "password"],
+            partialSuccess: false
+        )
         let next = try XCTUnwrap(stateMachine.receiveUserAuthFailure(failure)).wait()
 
         XCTAssertEqual(next, Self.passwordRequest)
@@ -1765,6 +1772,32 @@ extension UserAuthenticationStateMachineTests {
         XCTAssertNoThrow(try stateMachine.receiveUserAuthSuccess())
     }
 
+    func testCertificateSignerOfferIsSignedUnderItsCertificateAlgorithm() throws {
+        let group = MultiThreadedEventLoopGroup(numberOfThreads: 1)
+        defer { XCTAssertNoThrow(try group.syncShutdownGracefully()) }
+        let certificateDelegate = try InfiniteCertificateDelegate()
+        let certifiedKey = NIOSSHPublicKey(certificateDelegate.certifiedKey)
+        let signer = ScriptedSigner(.sign(certificateDelegate.privateKey), sessionID: self.sessionID)
+        let delegate = SignerThenPasswordDelegate(publicKey: certifiedKey, signer: signer)
+        var (stateMachine, _) = try self.sendSignerQuery(delegate, loop: group.next())
+
+        let signed = try XCTUnwrap(try XCTUnwrap(stateMachine.receiveUserAuthPKOK(self.pkOK(for: certifiedKey))).wait())
+
+        guard case .publicKey(.known(let key, .some(let signature))) = signed.method else {
+            return XCTFail("Expected a signed publickey request, got \(signed.method)")
+        }
+        XCTAssertEqual(key, certifiedKey)
+        let payload = UserAuthSignablePayload(
+            sessionIdentifier: self.sessionID,
+            userName: "foo",
+            serviceName: "ssh-connection",
+            publicKey: key
+        )
+        XCTAssertTrue(key.isValidSignature(signature, for: payload))
+        XCTAssertEqual(signer.snapshot.algorithms, ["ecdsa-sha2-nistp256-cert-v01@openssh.com"])
+        XCTAssertEqual(delegate.offers, 1)
+    }
+
     func testFailedSignSendsNothingAndAsksForTheNextOffer() throws {
         let group = MultiThreadedEventLoopGroup(numberOfThreads: 1)
         defer { XCTAssertNoThrow(try group.syncShutdownGracefully()) }
@@ -1773,7 +1806,10 @@ extension UserAuthenticationStateMachineTests {
         let cases: [(name: String, offered: NIOSSHPublicKey, script: ScriptedSigner.Script)] = [
             ("signer throws", ed25519.publicKey, .throwError),
             ("signature does not verify", ed25519.publicKey, .sign(NIOSSHPrivateKey(ed25519Key: .init()))),
-            ("wrong algorithm", NIOSSHPrivateKey(rsaSHA512Key: rsa).publicKey, .sign(NIOSSHPrivateKey(rsaSHA256Key: rsa))),
+            (
+                "wrong algorithm", NIOSSHPrivateKey(rsaSHA512Key: rsa).publicKey,
+                .sign(NIOSSHPrivateKey(rsaSHA256Key: rsa))
+            ),
         ]
 
         for testCase in cases {
@@ -1804,7 +1840,7 @@ extension UserAuthenticationStateMachineTests {
         var (stateMachine, _) = try self.sendSignerQuery(delegate, loop: group.next())
 
         let pending = try XCTUnwrap(stateMachine.receiveUserAuthPKOK(self.pkOK(for: key.publicKey)))
-        stateMachine.cancelPendingSign()
+        stateMachine.takePendingSign()?.cancel()
 
         XCTAssertNil(try pending.wait())
         signer.release()
@@ -1823,7 +1859,7 @@ extension UserAuthenticationStateMachineTests {
         var (stateMachine, _) = try self.sendSignerQuery(delegate, loop: group.next())
 
         let pending = try XCTUnwrap(stateMachine.receiveUserAuthPKOK(self.pkOK(for: key.publicKey)))
-        stateMachine.cancelPendingSign()
+        stateMachine.takePendingSign()?.cancel()
 
         XCTAssertNil(try pending.wait())
         self.wait(for: [finished], timeout: 30)

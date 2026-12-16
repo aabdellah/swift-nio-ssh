@@ -1469,13 +1469,13 @@ class EndToEndTests: XCTestCase {
         XCTAssertNoThrow(try self.channel.configureWithHarness(harness))
         XCTAssertNoThrow(try self.channel.activate())
         XCTAssertNoThrow(try self.channel.interactInMemory())
-        XCTAssertEqual(signer.snapshot.calls, 1)
 
         XCTAssertNoThrow(try self.channel.client.close().wait())
         signer.release()
         self.wait(for: [finished], timeout: 30)
         self.channel.run()
 
+        XCTAssertEqual(signer.snapshot.calls, 1)
         XCTAssertTrue(signer.snapshot.sawCancellation)
         XCTAssertNil(try self.channel.client.readOutbound(as: IOData.self))
     }

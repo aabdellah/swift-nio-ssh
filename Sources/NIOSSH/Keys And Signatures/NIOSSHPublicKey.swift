@@ -266,6 +266,46 @@ extension NIOSSHPublicKey {
             "rsa-sha2-256".utf8, "rsa-sha2-512".utf8,
         ]
     }
+
+    private static let certificateSuffix = "-cert-v01@openssh.com"
+
+    /// The key type an algorithm name stands for, so that names for one key compare equal:
+    /// "ssh-rsa", "rsa-sha2-256" and "rsa-sha2-512" are all "ssh-rsa", and each certificate name maps
+    /// the same way with its certificate suffix kept. Nil for a name this library does not know.
+    internal static func keyTypeFamily(ofAlgorithmName name: String) -> String? {
+        var base = Substring(name)
+        var certificate = false
+        if base.hasSuffix(Self.certificateSuffix) {
+            base = base.dropLast(Self.certificateSuffix.utf8.count)
+            certificate = true
+        }
+        let family: String
+        switch base {
+        case "ssh-rsa", "rsa-sha2-256", "rsa-sha2-512":
+            family = "ssh-rsa"
+        case "ssh-ed25519", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521":
+            family = String(base)
+        default:
+            return nil
+        }
+        return certificate ? family + Self.certificateSuffix : family
+    }
+
+    /// The raw RSA key and whether it is tagged for rsa-sha2-512, or nil for any other key.
+    internal var rsaKeyAndIsSHA512: (key: NIOSSHRSAPublicKey, isSHA512: Bool)? {
+        switch self.backingKey {
+        case .rsaSHA256(let key): return (key, false)
+        case .rsaSHA512(let key): return (key, true)
+        default: return nil
+        }
+    }
+
+    /// The key as it is written on the wire. Two keys are the same key when these bytes are equal.
+    internal var wireBlob: ByteBuffer {
+        var buffer = ByteBuffer()
+        buffer.writeSSHHostKey(self)
+        return buffer
+    }
 }
 
 extension NIOSSHPublicKey.BackingKey: Equatable {

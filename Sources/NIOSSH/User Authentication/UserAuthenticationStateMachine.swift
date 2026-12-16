@@ -37,6 +37,13 @@ struct UserAuthenticationStateMachine {
     /// disconnecting. Taken from `SSHServerConfiguration`; `.max` for clients, which never enforce it.
     private let maxAuthAttempts: Int
 
+    /// The client's publickey query in flight: a signer-backed key sent without a signature, and the
+    /// sign started once the server answered PK_OK for it.
+    private var clientQuery: ClientQuery?
+
+    /// The methods the server listed in its last failure, for the next offer after a failed sign.
+    private var lastAvailableMethods: NIOSSHAvailableUserAuthenticationMethods = .all
+
     init(role: SSHConnectionRole, loop: EventLoop, sessionID: ByteBuffer) {
         self.state = .idle
         self.delegate = UserAuthDelegate(role: role)
@@ -57,6 +64,14 @@ struct UserAuthenticationStateMachine {
     fileprivate static let serviceName: String = "ssh-userauth"
 
     fileprivate static let nextServiceName: String = "ssh-connection"
+
+    private struct ClientQuery {
+        var username: String
+        var service: String
+        var key: NIOSSHPublicKey
+        var signer: any NIOSSHUserAuthenticationSigner
+        var pendingSign: PendingUserAuthSign?
+    }
 
     private static let tooManyTriesDisconnect = SSHMessage.DisconnectMessage(
         reason: 11,  // SSH_DISCONNECT_BY_APPLICATION
@@ -140,7 +155,13 @@ extension UserAuthenticationStateMachine {
 
             // Cool, we can begin the auth dance.
             self.state = .awaitingNextRequest(attempts: 0)
-            return self.requestNextAuthRequest(methods: .all, delegate: delegate)
+            return Self.requestNextAuthRequest(
+                methods: .all,
+                delegate: delegate,
+                loop: self.loop,
+                sessionID: self.sessionID,
+                serverSignatureAlgorithms: self.serverSignatureAlgorithms
+            )
         case (.client, .authenticationSucceeded):
             // We should ignore all further auth messages in this state.
             return nil
@@ -259,13 +280,22 @@ extension UserAuthenticationStateMachine {
             self.state = .awaitingNextRequest(attempts: attempts)
             precondition(responseCount == 1, "We don't support parallel authentication attempts yet!")
             let methods = NIOSSHAvailableUserAuthenticationMethods(message)
+            // A refused query never reaches its signer.
+            self.clientQuery = nil
+            self.lastAvailableMethods = methods
             // RFC 4252 §5.1: a failure with `partial success = true` means the previous method
             // was accepted and the server now requires a further method (multi-factor). Signal
             // the delegate before requesting the next stage so it can reset per-stage state.
             if message.partialSuccess {
                 delegate.partialAuthenticationSucceeded(remainingMethods: methods)
             }
-            return self.requestNextAuthRequest(methods: methods, delegate: delegate)
+            return Self.requestNextAuthRequest(
+                methods: methods,
+                delegate: delegate,
+                loop: self.loop,
+                sessionID: self.sessionID,
+                serverSignatureAlgorithms: self.serverSignatureAlgorithms
+            )
         case (.client, .authenticationSucceeded):
             // We should ignore all further auth messages in this state.
             return nil
@@ -288,6 +318,109 @@ extension UserAuthenticationStateMachine {
                 violation: "client sent user auth failure"
             )
         }
+    }
+
+    /// We've received `SSH_MSG_USERAUTH_PK_OK`: the server would accept the key our query offered.
+    ///
+    /// Starts the signer for that key. The future yields the signed request, or the next offer when the
+    /// sign fails (nothing is sent for the failed one), or nil when the connection closed first.
+    mutating func receiveUserAuthPKOK(
+        _ message: SSHMessage.UserAuthPKOKMessage
+    ) throws -> EventLoopFuture<SSHMessage.UserAuthRequestMessage?>? {
+        switch (self.delegate, self.state) {
+        case (.client(let delegate), .awaitingResponses(let attempts, _)):
+            // OpenSSH ends the connection on a PK_OK for a key it did not offer
+            // (sshconnect2.c input_userauth_pk_ok), and so do we.
+            guard var query = self.clientQuery, query.pendingSign == nil,
+                query.key.wireBlob == message.key.wireBlob
+            else {
+                throw NIOSSHError.protocolViolation(
+                    protocolName: Self.protocolName,
+                    violation: "PK_OK for a key that was not offered"
+                )
+            }
+            self.state = .awaitingNextRequest(attempts: attempts)
+
+            let key = query.key
+            let signer = query.signer
+            let algorithm = String(decoding: key.signatureAlgorithm, as: UTF8.self)
+            let payload = UserAuthSignablePayload(
+                sessionIdentifier: self.sessionID,
+                userName: query.username,
+                serviceName: query.service,
+                publicKey: key
+            ).bytes
+            let pending = PendingUserAuthSign(on: self.loop) {
+                try await signer.sign(payload: payload, algorithm: algorithm, publicKey: key)
+            }
+            query.pendingSign = pending
+            self.clientQuery = query
+
+            let username = query.username
+            let service = query.service
+            let next = NextOfferContext(
+                delegate: delegate,
+                methods: self.lastAvailableMethods,
+                loop: self.loop,
+                sessionID: self.sessionID,
+                serverSignatureAlgorithms: self.serverSignatureAlgorithms
+            )
+            return pending.futureResult.flatMap { outcome in
+                if pending.isClosed {
+                    return next.loop.makeSucceededFuture(nil)
+                }
+                switch outcome {
+                case .cancelled:
+                    return next.loop.makeSucceededFuture(nil)
+                // Verifying against the queried key also checks the signature's algorithm: an RSA key
+                // carries the queried SHA-2 variant and accepts only that one, and a certificate
+                // accepts only its own key's signature type.
+                case .signed(let signature)
+                where key.isValidSignature(
+                    signature,
+                    for: UserAuthSignablePayload(
+                        sessionIdentifier: next.sessionID,
+                        userName: username,
+                        serviceName: service,
+                        publicKey: key
+                    )
+                ):
+                    return next.loop.makeSucceededFuture(
+                        SSHMessage.UserAuthRequestMessage(
+                            username: username,
+                            service: service,
+                            method: .publicKey(.known(key: key, signature: signature))
+                        )
+                    )
+                case .signed, .failed:
+                    // A failed sign sends nothing and is not retried: on to the next offer
+                    // (sshconnect2.c input_userauth_pk_ok after sign_and_send_pubkey returns 0).
+                    return next.requestNextAuthRequest()
+                }
+            }
+        case (.client, .authenticationSucceeded):
+            // We should ignore all further auth messages in this state.
+            return nil
+        case (.client, _):
+            throw NIOSSHError.protocolViolation(
+                protocolName: Self.protocolName,
+                violation: "PK_OK for a key that was not offered"
+            )
+        case (.server, _):
+            throw NIOSSHError.protocolViolation(
+                protocolName: Self.protocolName,
+                violation: "client sent PK_OK"
+            )
+        }
+    }
+
+    /// The connection closed: ends the query and hands back its pending sign, if any.
+    ///
+    /// The caller cancels it once it no longer holds this state machine: cancelling settles the sign's
+    /// future at once, and that runs the connection's callbacks.
+    mutating func takePendingSign() -> PendingUserAuthSign? {
+        defer { self.clientQuery = nil }
+        return self.clientQuery?.pendingSign
     }
 
     /// We've received an RFC 4256 `SSH_MSG_USERAUTH_INFO_REQUEST` (message number 60,
@@ -429,6 +562,19 @@ extension UserAuthenticationStateMachine {
             } else {
                 self.clientInFlightMethodIsKeyboardInteractive = false
             }
+            if let querySigner = message.querySigner,
+                case .publicKey(.known(key: let key, signature: .none)) = message.method
+            {
+                self.clientQuery = ClientQuery(
+                    username: message.username,
+                    service: message.service,
+                    key: key,
+                    signer: querySigner.signer,
+                    pendingSign: nil
+                )
+            } else {
+                self.clientQuery = nil
+            }
             self.state = .awaitingResponses(attempts: attempts, pending: 1)
         case (.client, .idle),
             (.client, .awaitingServiceAcceptance):
@@ -565,16 +711,39 @@ extension UserAuthenticationStateMachine {
 // MARK: Interacting with client delegate
 
 extension UserAuthenticationStateMachine {
-    fileprivate func requestNextAuthRequest(
+    /// What asking for the next offer needs, carried into the callback that runs when a sign settles.
+    ///
+    /// The delegate is not `Sendable`; it is only ever called on `loop`, where that callback runs.
+    fileprivate struct NextOfferContext: @unchecked Sendable {
+        let delegate: NIOSSHClientUserAuthenticationDelegate
+        let methods: NIOSSHAvailableUserAuthenticationMethods
+        let loop: EventLoop
+        let sessionID: ByteBuffer
+        let serverSignatureAlgorithms: [Substring]?
+
+        func requestNextAuthRequest() -> EventLoopFuture<SSHMessage.UserAuthRequestMessage?> {
+            self.loop.preconditionInEventLoop()
+            return UserAuthenticationStateMachine.requestNextAuthRequest(
+                methods: self.methods,
+                delegate: self.delegate,
+                loop: self.loop,
+                sessionID: self.sessionID,
+                serverSignatureAlgorithms: self.serverSignatureAlgorithms
+            )
+        }
+    }
+
+    fileprivate static func requestNextAuthRequest(
         methods: NIOSSHAvailableUserAuthenticationMethods,
-        delegate: NIOSSHClientUserAuthenticationDelegate
+        delegate: NIOSSHClientUserAuthenticationDelegate,
+        loop: EventLoop,
+        sessionID: ByteBuffer,
+        serverSignatureAlgorithms: [Substring]?
     ) -> EventLoopFuture<SSHMessage.UserAuthRequestMessage?> {
-        let promise = self.loop.makePromise(of: NIOSSHUserAuthenticationOffer?.self)
+        let promise = loop.makePromise(of: NIOSSHUserAuthenticationOffer?.self)
         delegate.nextAuthenticationType(availableMethods: methods, nextChallengePromise: promise)
 
-        // The explicit capture list is here to force a copy of the buffer, rather than capturing self.
-        return promise.futureResult.flatMapThrowing {
-            [sessionID = self.sessionID, serverSignatureAlgorithms = self.serverSignatureAlgorithms] request in
+        return promise.futureResult.flatMapThrowing { request in
             try request.map {
                 try SSHMessage.UserAuthRequestMessage(
                     request: $0,
@@ -641,7 +810,10 @@ extension UserAuthenticationStateMachine {
         case .publicKey(.known(key: let key, signature: .none)):
             // This is a weird wrinkle in public key auth: it's a request to ask whether a given key is valid, but not to validate that key itself.
             // For now we do a shortcut: we just say that all keys are acceptable, rather than ask the delegate.
-            return self.loop.makeSucceededFuture(.publicKeyOK(.init(key: key)))
+            // RFC 4252 §7: PK_OK echoes the algorithm name from the request.
+            return self.loop.makeSucceededFuture(
+                .publicKeyOK(.init(algorithm: String(decoding: key.signatureAlgorithm, as: UTF8.self), key: key))
+            )
 
         case .publicKey(.unknown):
             // We don't known the algorithm, the auth attempt has failed.

@@ -206,6 +206,10 @@ extension NIOSSHHandler: ChannelDuplexHandler {
     }
 
     public func channelInactive(context: ChannelHandlerContext) {
+        // A user authentication sign still running is cancelled; its late result is dropped. Cancelling
+        // settles its future at once, so it runs after the state machine is no longer being changed.
+        let pendingSign = self.stateMachine.takePendingUserAuthSign()
+        pendingSign?.cancel()
         self.rekeyController?.scheduled?.cancel()
         self.rekeyController?.scheduled = nil
         self.failPendingRekeyCompletions(ChannelError.eof)
@@ -342,8 +346,11 @@ extension NIOSSHHandler: ChannelDuplexHandler {
             try self.handleGlobalRequest(message)
         case .globalRequestResponse(let response):
             try self.handleGlobalRequestResponse(response)
-        case .disconnect:
-            // Welp, we immediately have to close.
+        case .disconnect(let message):
+            // The peer's reason and text go up the pipeline, then we immediately have to close.
+            context.fireUserInboundEventTriggered(
+                NIOSSHRemoteDisconnect(reason: message.reason, description: message.description)
+            )
             context.close(promise: nil)
         case .event(let event):
             context.fireUserInboundEventTriggered(event)
@@ -869,5 +876,21 @@ extension NIOSSHHandler: SSHMultiplexerDelegate {
         if !self.expectingChannelReadComplete {
             self.context?.flush()
         }
+    }
+}
+
+/// The peer sent `SSH_MSG_DISCONNECT`. Fired inbound before the connection closes.
+///
+/// `description` is the peer's text, untrusted: escape it before showing it.
+public struct NIOSSHRemoteDisconnect: Hashable, Sendable {
+    /// The RFC 4253 §11.1 reason code.
+    public var reason: UInt32
+
+    /// The peer's description of why it disconnected.
+    public var description: String
+
+    public init(reason: UInt32, description: String) {
+        self.reason = reason
+        self.description = description
     }
 }

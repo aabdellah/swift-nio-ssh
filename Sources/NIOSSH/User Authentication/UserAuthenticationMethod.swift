@@ -208,24 +208,38 @@ extension NIOSSHUserAuthenticationOffer {
 extension NIOSSHUserAuthenticationOffer.Offer {
     /// Information provided by the client when attempting to perform private key authentication.
     public struct PrivateKey: Sendable {
-        /// The client's private key.
-        ///
-        /// This is not sent to the server, but is used by ``NIOSSH`` to respond to auth challenges.
-        public var privateKey: NIOSSHPrivateKey
+        /// What produces the signature: a private key held in memory, or an external signer.
+        internal enum Source: Sendable {
+            case key(NIOSSHPrivateKey)
+            case signer(any NIOSSHUserAuthenticationSigner)
+        }
+
+        internal var source: Source
 
         /// The client's public key.
         ///
         /// This is sent to the server.
         public var publicKey: NIOSSHPublicKey
 
+        /// Offers a key held in memory. The request carries its signature at once.
         public init(privateKey: NIOSSHPrivateKey) {
-            self.privateKey = privateKey
+            self.source = .key(privateKey)
             self.publicKey = privateKey.publicKey
         }
 
+        /// Offers a certificate whose private half is held in memory. The request carries its signature at once.
         public init(privateKey: NIOSSHPrivateKey, certifiedKey: NIOSSHCertifiedPublicKey) {
-            self.privateKey = privateKey
+            self.source = .key(privateKey)
             self.publicKey = NIOSSHPublicKey(certifiedKey)
+        }
+
+        /// Offers a key whose private half lives elsewhere, such as in an agent.
+        ///
+        /// The client first asks the server whether it would accept `publicKey`, without a signature.
+        /// `signer` is called only after the server answers `SSH_MSG_USERAUTH_PK_OK` for that key.
+        public init(publicKey: NIOSSHPublicKey, signer: some NIOSSHUserAuthenticationSigner) {
+            self.source = .signer(signer)
+            self.publicKey = publicKey
         }
     }
 
@@ -286,10 +300,27 @@ extension SSHMessage.UserAuthRequestMessage {
 
         switch request.offer {
         case .privateKey(let privateKeyRequest):
+            let offeredPrivateKey: NIOSSHPrivateKey
+            switch privateKeyRequest.source {
+            case .key(let key):
+                offeredPrivateKey = key
+            case .signer(let signer):
+                // A signer-backed offer is a query first: the signer is asked only after PK_OK.
+                var publicKey = privateKeyRequest.publicKey
+                if let raw = publicKey.rsaKeyAndIsSHA512,
+                    let wantSHA512 = Self.preferredRSAIsSHA512(serverSignatureAlgorithms: serverSignatureAlgorithms),
+                    wantSHA512 != raw.isSHA512
+                {
+                    publicKey = NIOSSHPublicKey(backingKey: wantSHA512 ? .rsaSHA512(raw.key) : .rsaSHA256(raw.key))
+                }
+                self.method = .publicKey(.known(key: publicKey, signature: nil))
+                self.querySigner = QuerySigner(signer: signer)
+                return
+            }
             // Pick the RSA variant from server-sig-algs (conservative when absent).
             // Only re-wrap a plain (non-certificate) RSA key: a certificate carries its
             // own public-key structure that must be preserved on the wire (C3 paths).
-            var privateKey = privateKeyRequest.privateKey
+            var privateKey = offeredPrivateKey
             var publicKey = privateKeyRequest.publicKey
             if case .certified = publicKey.backingKey {
                 // Certificate-backed offer: keep the offered key as-is.
