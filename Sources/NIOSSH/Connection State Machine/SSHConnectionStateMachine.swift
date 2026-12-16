@@ -1446,6 +1446,16 @@ extension SSHConnectionStateMachine {
         }
     }
 
+    /// Test-only: serializes `message` under the user authentication state's keys, past every state check, so a
+    /// test can play a server that sends what this one never would.
+    mutating func _testOnlySerializeUnchecked(_ message: SSHMessage, to buffer: inout ByteBuffer) throws {
+        guard case .userAuthentication(var state) = self.state else {
+            preconditionFailure("only in user authentication")
+        }
+        try state.serializer.serialize(message: message, to: &buffer)
+        self.state = .userAuthentication(state)
+    }
+
     /// Test-only: the outbound packet sequence number while active. Used by strict-KEX
     /// rekey tests to assert the sequence number was reset after a re-key's NEWKEYS.
     var _testOnlyOutboundSequenceNumber: UInt32? {

@@ -1033,6 +1033,13 @@ extension NIOSSHHandler {
         return String(scalars)
     }
 
+    // This function is for testing purposes only: writes `message` past the state machine's checks.
+    internal func _writeUnchecked(_ message: SSHMessage) throws {
+        var buffer = self.context!.channel.allocator.buffer(capacity: 0)
+        try self.stateMachine._testOnlySerializeUnchecked(message, to: &buffer)
+        self.context!.writeAndFlush(self.wrapOutboundOut(buffer), promise: nil)
+    }
+
     // This function is for testing purposes only.
     internal func _disconnect() throws {
         // As this is test-only there are a bunch of preconditions in here, we don't really mind if we hit them in testing.

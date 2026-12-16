@@ -268,6 +268,63 @@ final class HoldingServerAuthDelegate: NIOSSHServerUserAuthenticationDelegate {
     }
 }
 
+/// Answers each request for an offer from `offers`, in order, then holds every later one, and holds every
+/// keyboard-interactive challenge.
+final class HoldingClientAuthDelegate: NIOSSHClientUserAuthenticationDelegate {
+    var offers: [NIOSSHUserAuthenticationOffer]
+    private(set) var heldOffers: [EventLoopPromise<NIOSSHUserAuthenticationOffer?>] = []
+    private(set) var heldChallenges: [EventLoopPromise<[String]>] = []
+
+    init(offers: [NIOSSHUserAuthenticationOffer] = []) {
+        self.offers = offers
+    }
+
+    func nextAuthenticationType(
+        availableMethods: NIOSSHAvailableUserAuthenticationMethods,
+        nextChallengePromise: EventLoopPromise<NIOSSHUserAuthenticationOffer?>
+    ) {
+        if self.offers.isEmpty {
+            self.heldOffers.append(nextChallengePromise)
+        } else {
+            nextChallengePromise.succeed(self.offers.removeFirst())
+        }
+    }
+
+    func respondToKeyboardInteractiveChallenge(
+        name: String,
+        instruction: String,
+        prompts: [KeyboardInteractivePrompt],
+        responsePromise: EventLoopPromise<[String]>
+    ) {
+        self.heldChallenges.append(responsePromise)
+    }
+}
+
+/// Never answers a host key check, so the client's key exchange stays open.
+final class HoldingHostKeyDelegate: NIOSSHClientServerAuthenticationDelegate {
+    private(set) var held: [EventLoopPromise<Void>] = []
+
+    func validateHostKey(hostKey: NIOSSHPublicKey, validationCompletePromise: EventLoopPromise<Void>) {
+        self.held.append(validationCompletePromise)
+    }
+}
+
+/// Plays the peer's end of the connection: closes from the transport side of the pipeline, so the handlers
+/// above it see only `channelInactive`, as when the peer closes the socket. Add it at `.first`.
+final class PeerCloseSimulator: ChannelInboundHandler {
+    typealias InboundIn = Any
+
+    private var context: ChannelHandlerContext?
+
+    func handlerAdded(context: ChannelHandlerContext) {
+        self.context = context
+    }
+
+    func peerClosed() {
+        self.context?.close(promise: nil)
+    }
+}
+
 /// Accumulates the plaintext payload of every `.channel`-type `SSHChannelData` read on
 /// a child channel, in order. Used by the cross-rekey data-flow test to prove all bytes
 /// arrive intact across a mid-stream rekey.
@@ -1932,6 +1989,304 @@ class EndToEndTests: XCTestCase {
         XCTAssertEqual(recorder.log, ["inactive"])
         XCTAssertEqual(signer.snapshot.calls, 1)
         XCTAssertTrue(signer.snapshot.sawCancellation)
+    }
+
+    // MARK: A DISCONNECT buffered behind a pending answer
+
+    /// The client's end of a connection whose public key sign is held, with recorders on its pipeline.
+    private struct HeldSignClient {
+        var signer: ScriptedSigner
+        var finished: XCTestExpectation
+        var ends = ConnectionEndRecorder()
+        var events = UserEventExpecter()
+        var outbound = OutboundEventRecorder()
+        var peer = PeerCloseSimulator()
+
+        var remoteDisconnects: [NIOSSHRemoteDisconnect] {
+            self.events.userEvents.compactMap { $0 as? NIOSSHRemoteDisconnect }
+        }
+    }
+
+    /// Connects until the client's sign is held, so the client's inbound processing waits for it.
+    private func connectWithAHeldSign() throws -> HeldSignClient {
+        let key = NIOSSHPrivateKey(ed25519Key: .init())
+        let finished = self.expectation(description: "signer finished")
+        let signer = ScriptedSigner(.ignoreCancellationThenSign(key), sessionID: ByteBuffer()) { finished.fulfill() }
+        var harness = TestHarness()
+        harness.clientAuthDelegate = SignerThenPasswordDelegate(publicKey: key.publicKey, signer: signer)
+        harness.serverAuthDelegate = ExpectPublicKeyAuth(key.publicKey)
+        let client = HeldSignClient(signer: signer, finished: finished)
+
+        try self.channel.configureWithHarness(harness)
+        try self.channel.client.pipeline.syncOperations.addHandlers([client.ends, client.events])
+        try self.channel.client.pipeline.syncOperations.addHandler(client.outbound, position: .first)
+        try self.channel.client.pipeline.syncOperations.addHandler(client.peer, position: .first)
+        try self.channel.activate()
+        try self.channel.interactInMemory()
+        XCTAssertEqual(client.signer.snapshot.calls, 1)
+        return client
+    }
+
+    /// Lets the held sign finish and checks it saw its cancellation.
+    private func releaseHeldSign(_ client: HeldSignClient) {
+        client.signer.release()
+        self.wait(for: [client.finished], timeout: 30)
+        self.channel.run()
+        XCTAssertTrue(client.signer.snapshot.sawCancellation)
+    }
+
+    /// The server's DISCONNECT arrives while the client's sign is held, and then the server closes: the reason
+    /// and text reach the client before the end, the sign is cancelled, and the client writes nothing.
+    func testPeerClosingAfterItsDisconnectWhileASignIsHeldDeliversTheReason() throws {
+        let client = try self.connectWithAHeldSign()
+        self.channel.serverSSHHandler!.disconnect(reason: 11, description: "going away")
+        XCTAssertNoThrow(try self.channel.deliverServerOutbound())
+        XCTAssertEqual(client.ends.log, [])
+
+        let mark = client.outbound.log.count
+        client.peer.peerClosed()
+        XCTAssertEqual(client.ends.log, ["disconnect", "inactive"])
+        XCTAssertEqual(client.remoteDisconnects, [NIOSSHRemoteDisconnect(reason: 11, description: "going away")])
+        self.releaseHeldSign(client)
+        XCTAssertEqual(client.outbound.log[mark...].filter { $0 == "write" }, [])
+    }
+
+    /// A USERAUTH_SUCCESS buffered before the DISCONNECT has no effect: the reason arrives, the success does not.
+    func testPeerClosingAfterASuccessAndADisconnectDeliversOnlyTheReason() throws {
+        let client = try self.connectWithAHeldSign()
+        XCTAssertNoThrow(try self.channel.serverSSHHandler!._writeUnchecked(.userAuthSuccess))
+        self.channel.serverSSHHandler!.disconnect(reason: 11, description: "going away")
+        XCTAssertNoThrow(try self.channel.deliverServerOutbound())
+        XCTAssertEqual(client.ends.log, [])
+
+        let mark = client.outbound.log.count
+        client.peer.peerClosed()
+        XCTAssertEqual(client.ends.log, ["disconnect", "inactive"])
+        XCTAssertEqual(client.remoteDisconnects, [NIOSSHRemoteDisconnect(reason: 11, description: "going away")])
+        XCTAssertFalse(client.events.userEvents.contains { $0 is UserAuthSuccessEvent })
+        self.releaseHeldSign(client)
+        XCTAssertEqual(client.outbound.log[mark...].filter { $0 == "write" }, [])
+    }
+
+    /// A torn packet is all that is buffered when the peer closes: a plain close.
+    func testPeerClosingAfterATornPacketWhileASignIsHeldIsAPlainClose() throws {
+        let client = try self.connectWithAHeldSign()
+        var torn = self.channel.client.allocator.buffer(capacity: 8)
+        torn.writeBytes([0, 0, 0, 64, 1, 2, 3, 4])
+        XCTAssertNoThrow(try self.channel.client.writeInbound(torn))
+        XCTAssertEqual(client.ends.log, [])
+
+        client.peer.peerClosed()
+        XCTAssertEqual(client.ends.log, ["inactive"])
+        self.releaseHeldSign(client)
+    }
+
+    /// A packet that does not decrypt stops the read: the DISCONNECT behind it has no effect, a plain close.
+    func testPeerClosingAfterACorruptPacketAndADisconnectIsAPlainClose() throws {
+        let client = try self.connectWithAHeldSign()
+        var corrupt = self.channel.client.allocator.buffer(capacity: 36)
+        corrupt.writeBytes([0, 0, 0, 16])
+        corrupt.writeRepeatingByte(0, count: 32)
+        XCTAssertNoThrow(try self.channel.client.writeInbound(corrupt))
+        self.channel.serverSSHHandler!.disconnect(reason: 11, description: "going away")
+        XCTAssertNoThrow(try self.channel.deliverServerOutbound())
+        XCTAssertEqual(client.ends.log, [])
+
+        client.peer.peerClosed()
+        XCTAssertEqual(client.ends.log, ["inactive"])
+        XCTAssertEqual(client.remoteDisconnects, [])
+        self.releaseHeldSign(client)
+    }
+
+    /// The peer closes with nothing buffered while the sign is held: a plain close, and the sign is cancelled.
+    func testPeerClosingWhileASignIsHeldIsAPlainClose() throws {
+        let client = try self.connectWithAHeldSign()
+        client.peer.peerClosed()
+        XCTAssertEqual(client.ends.log, ["inactive"])
+        self.releaseHeldSign(client)
+    }
+
+    /// The client's first offer is held (after SERVICE_ACCEPT) when the server's DISCONNECT and close arrive:
+    /// the reason reaches the client.
+    func testPeerClosingAfterItsDisconnectWhileTheFirstOfferIsHeldDeliversTheReason() throws {
+        let clientAuth = HoldingClientAuthDelegate()
+        try self.assertBufferedDisconnectReachesTheClient(clientAuth: clientAuth) {
+            XCTAssertEqual(clientAuth.heldOffers.count, 1)
+        }
+        for promise in clientAuth.heldOffers { promise.succeed(nil) }
+    }
+
+    /// The client's next offer is held (after USERAUTH_FAILURE) when the server's DISCONNECT and close arrive:
+    /// the reason reaches the client.
+    func testPeerClosingAfterItsDisconnectWhileTheNextOfferIsHeldDeliversTheReason() throws {
+        let clientAuth = HoldingClientAuthDelegate(offers: [
+            NIOSSHUserAuthenticationOffer(username: "foo", serviceName: "", offer: .password(.init(password: "bar")))
+        ])
+        try self.assertBufferedDisconnectReachesTheClient(
+            clientAuth: clientAuth,
+            serverAuth: DenyAllServerAuthDelegate()
+        ) {
+            XCTAssertEqual(clientAuth.offers.count, 0)
+            XCTAssertEqual(clientAuth.heldOffers.count, 1)
+        }
+        for promise in clientAuth.heldOffers { promise.succeed(nil) }
+    }
+
+    /// The client's keyboard-interactive answer is held when the server's DISCONNECT and close arrive: the
+    /// reason reaches the client. The NIO server does not drive keyboard-interactive, so the test writes the
+    /// INFO_REQUEST past its checks and keeps the client's request from it.
+    func testPeerClosingAfterItsDisconnectWhileAChallengeIsHeldDeliversTheReason() throws {
+        let clientAuth = HoldingClientAuthDelegate()
+        var harness = TestHarness()
+        harness.clientAuthDelegate = clientAuth
+        harness.serverAuthDelegate = HoldingServerAuthDelegate()
+        let ends = ConnectionEndRecorder()
+        let events = UserEventExpecter()
+        let outbound = OutboundEventRecorder()
+        let peer = PeerCloseSimulator()
+
+        XCTAssertNoThrow(try self.channel.configureWithHarness(harness))
+        XCTAssertNoThrow(try self.channel.client.pipeline.syncOperations.addHandlers([ends, events]))
+        XCTAssertNoThrow(try self.channel.client.pipeline.syncOperations.addHandler(outbound, position: .first))
+        XCTAssertNoThrow(try self.channel.client.pipeline.syncOperations.addHandler(peer, position: .first))
+        XCTAssertNoThrow(try self.channel.activate())
+        XCTAssertNoThrow(try self.channel.interactInMemory())
+        XCTAssertEqual(clientAuth.heldOffers.count, 1)
+
+        // The client's keyboard-interactive request never reaches the server, which would refuse it.
+        outbound.failWrites = true
+        clientAuth.heldOffers[0].succeed(
+            NIOSSHUserAuthenticationOffer(
+                username: "foo",
+                serviceName: "",
+                offer: .keyboardInteractive(.init(submethods: ""))
+            )
+        )
+        self.channel.run()
+        let request = SSHMessage.UserAuthInfoRequestMessage(
+            name: "",
+            instruction: "",
+            languageTag: "",
+            prompts: [.init(prompt: "Code: ", echo: false)]
+        )
+        XCTAssertNoThrow(try self.channel.serverSSHHandler!._writeUnchecked(.userAuthInfoRequest(request)))
+        XCTAssertNoThrow(try self.channel.deliverServerOutbound())
+        XCTAssertEqual(clientAuth.heldChallenges.count, 1)
+
+        self.channel.serverSSHHandler!.disconnect(reason: 11, description: "going away")
+        XCTAssertNoThrow(try self.channel.deliverServerOutbound())
+        XCTAssertEqual(ends.log, [])
+
+        let mark = outbound.log.count
+        peer.peerClosed()
+        XCTAssertEqual(ends.log, ["disconnect", "inactive"])
+        XCTAssertEqual(
+            events.userEvents.compactMap { $0 as? NIOSSHRemoteDisconnect },
+            [NIOSSHRemoteDisconnect(reason: 11, description: "going away")]
+        )
+        XCTAssertEqual(outbound.log[mark...].filter { $0 == "write" }, [])
+        for promise in clientAuth.heldChallenges { promise.fail(NIOSSHKeyboardInteractiveUnsupportedError()) }
+    }
+
+    /// The server's answer to a login is held by its delegate when the client's DISCONNECT and close arrive:
+    /// the reason reaches the server.
+    func testPeerClosingAfterItsDisconnectWhileTheServerHoldsARequestDeliversTheReason() throws {
+        let holding = HoldingServerAuthDelegate()
+        var harness = TestHarness()
+        harness.serverAuthDelegate = holding
+        let ends = ConnectionEndRecorder()
+        let events = UserEventExpecter()
+        let outbound = OutboundEventRecorder()
+        let peer = PeerCloseSimulator()
+
+        XCTAssertNoThrow(try self.channel.configureWithHarness(harness))
+        XCTAssertNoThrow(try self.channel.server.pipeline.syncOperations.addHandlers([ends, events]))
+        XCTAssertNoThrow(try self.channel.server.pipeline.syncOperations.addHandler(outbound, position: .first))
+        XCTAssertNoThrow(try self.channel.server.pipeline.syncOperations.addHandler(peer, position: .first))
+        XCTAssertNoThrow(try self.channel.activate())
+        XCTAssertNoThrow(try self.channel.interactInMemory())
+        XCTAssertEqual(holding.held.count, 1)
+
+        self.channel.clientSSHHandler!.disconnect(reason: 11, description: "going away")
+        XCTAssertNoThrow(try self.channel.deliverClientOutbound())
+        XCTAssertEqual(ends.log, [])
+
+        let mark = outbound.log.count
+        peer.peerClosed()
+        XCTAssertEqual(ends.log, ["disconnect", "inactive"])
+        XCTAssertEqual(
+            events.userEvents.compactMap { $0 as? NIOSSHRemoteDisconnect },
+            [NIOSSHRemoteDisconnect(reason: 11, description: "going away")]
+        )
+        XCTAssertEqual(outbound.log[mark...].filter { $0 == "write" }, [])
+        for promise in holding.held { promise.succeed(.success) }
+    }
+
+    /// The client's host key check is held when the server's DISCONNECT and close arrive. The server sent its
+    /// NEWKEYS with its key exchange reply, so the DISCONNECT is under keys the client has not taken: the read
+    /// stops at NEWKEYS and the end is a plain close.
+    func testPeerClosingWhileTheHostKeyCheckIsHeldStopsAtNewKeys() throws {
+        let hostKeys = HoldingHostKeyDelegate()
+        var harness = TestHarness()
+        harness.clientServerAuthDelegate = hostKeys
+        let ends = ConnectionEndRecorder()
+        let serverOutbound = OutboundEventRecorder()
+        let peer = PeerCloseSimulator()
+
+        XCTAssertNoThrow(try self.channel.configureWithHarness(harness))
+        XCTAssertNoThrow(try self.channel.client.pipeline.syncOperations.addHandler(ends))
+        XCTAssertNoThrow(try self.channel.client.pipeline.syncOperations.addHandler(peer, position: .first))
+        XCTAssertNoThrow(try self.channel.server.pipeline.syncOperations.addHandler(serverOutbound, position: .first))
+        XCTAssertNoThrow(try self.channel.activate())
+        XCTAssertNoThrow(try self.channel.interactInMemory())
+        XCTAssertEqual(hostKeys.held.count, 1)
+
+        let serverMark = serverOutbound.log.count
+        self.channel.serverSSHHandler!.disconnect(reason: 11, description: "going away")
+        XCTAssertEqual(Array(serverOutbound.log[serverMark...]), ["write", "flush", "close"])
+        XCTAssertNoThrow(try self.channel.deliverServerOutbound())
+        XCTAssertEqual(ends.log, [])
+
+        peer.peerClosed()
+        XCTAssertEqual(ends.log, ["inactive"])
+        for promise in hostKeys.held { promise.fail(ChannelError.eof) }
+    }
+
+    /// Connects with `clientAuth` until it holds an answer (`held` checks which), then the server sends its
+    /// DISCONNECT and closes: the reason reaches the client before the end, and the client writes nothing.
+    private func assertBufferedDisconnectReachesTheClient(
+        clientAuth: HoldingClientAuthDelegate,
+        serverAuth: NIOSSHServerUserAuthenticationDelegate? = nil,
+        held: () -> Void
+    ) throws {
+        var harness = TestHarness()
+        harness.clientAuthDelegate = clientAuth
+        if let serverAuth { harness.serverAuthDelegate = serverAuth }
+        let ends = ConnectionEndRecorder()
+        let events = UserEventExpecter()
+        let outbound = OutboundEventRecorder()
+        let peer = PeerCloseSimulator()
+
+        try self.channel.configureWithHarness(harness)
+        try self.channel.client.pipeline.syncOperations.addHandlers([ends, events])
+        try self.channel.client.pipeline.syncOperations.addHandler(outbound, position: .first)
+        try self.channel.client.pipeline.syncOperations.addHandler(peer, position: .first)
+        try self.channel.activate()
+        try self.channel.interactInMemory()
+        held()
+
+        self.channel.serverSSHHandler!.disconnect(reason: 11, description: "going away")
+        try self.channel.deliverServerOutbound()
+        XCTAssertEqual(ends.log, [])
+
+        let mark = outbound.log.count
+        peer.peerClosed()
+        XCTAssertEqual(ends.log, ["disconnect", "inactive"])
+        XCTAssertEqual(
+            events.userEvents.compactMap { $0 as? NIOSSHRemoteDisconnect },
+            [NIOSSHRemoteDisconnect(reason: 11, description: "going away")]
+        )
+        XCTAssertEqual(outbound.log[mark...].filter { $0 == "write" }, [])
     }
 
     /// A DISCONNECT from the server reaches the client's pipeline with its reason code and text before
