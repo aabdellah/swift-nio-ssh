@@ -87,9 +87,14 @@ public final class NIOSSHHandler {
 
     /// True while the state machine processes one inbound message. A delegate it calls (a server's
     /// `requestReceived`, a client's auth or host-key delegate) may close the channel on the spot, and
-    /// `channelInactive` then runs inside that access: it must not touch the state machine, so the pending
-    /// sign is taken out once the message's processing returns.
+    /// `channelInactive` then runs inside that access. Nothing may reach the state machine there, and the
+    /// teardown runs user code (promises, child channels, the next handlers) that can, so the whole teardown
+    /// waits until that processing returns (`teardownAfterProcessing`).
     private var processingInboundMessage = false
+
+    /// Set when `channelInactive` arrived while an inbound message was being processed: the inbound pump runs
+    /// the teardown once that processing returns.
+    private var teardownAfterProcessing = false
 
     /// Connection-layer messages from child channels (channel data, EOF, window
     /// adjust, …) that arrived while a rekey was in flight. RFC 4253 §7.1 forbids
@@ -216,15 +221,23 @@ extension NIOSSHHandler: ChannelDuplexHandler {
     }
 
     public func channelInactive(context: ChannelHandlerContext) {
-        // A user authentication sign still running is cancelled; its late result is dropped. Cancelling
-        // settles its future at once, so it runs after the state machine is no longer being changed, and
-        // after `connectionEnded` is set, so it does not resume the inbound pump on a dead connection. When a
-        // delegate closed the channel inside an inbound message's processing, the cancel waits until that
-        // processing returns (`drainBufferedInboundMessages`).
+        // `connectionEnded` is set first, so a sign cancelled below does not resume the inbound pump on a dead
+        // connection, and the pump processes nothing more. When a delegate closed the channel inside an
+        // inbound message's processing, the whole teardown waits until that processing returns
+        // (`drainBufferedInboundMessages`): it runs user code that may reach the state machine.
         self.connectionEnded = true
-        if !self.processingInboundMessage {
-            self.cancelPendingUserAuthSign()
+        if self.processingInboundMessage {
+            self.teardownAfterProcessing = true
+            return
         }
+        self.tearDown(context: context)
+    }
+
+    /// Ends the connection's work once the channel is inactive. A user authentication sign still running
+    /// is cancelled; its late result is dropped. Cancelling settles its future at once, so this runs only
+    /// while the state machine is not being changed.
+    private func tearDown(context: ChannelHandlerContext) {
+        self.cancelPendingUserAuthSign()
         self.rekeyController?.scheduled?.cancel()
         self.rekeyController?.scheduled = nil
         self.failPendingRekeyCompletions(ChannelError.eof)
@@ -252,11 +265,17 @@ extension NIOSSHHandler: ChannelDuplexHandler {
         self.considerRekey(transferredBytes: inboundByteCount, context: context)
     }
 
-    /// Cancels a user authentication sign still running; its late result is dropped. Cancelling settles its
-    /// future at once, so it runs only while the state machine is not being changed.
+    /// Cancels a user authentication sign still running; its late result is dropped.
     private func cancelPendingUserAuthSign() {
         let pendingSign = self.stateMachine.takePendingUserAuthSign()
         pendingSign?.cancel()
+    }
+
+    /// The teardown a close made inside an inbound message's processing left for the pump, run once.
+    private func tearDownIfDeferred(context: ChannelHandlerContext) {
+        guard self.teardownAfterProcessing else { return }
+        self.teardownAfterProcessing = false
+        self.tearDown(context: context)
     }
 
     /// Process buffered inbound messages until the buffer is drained or an
@@ -264,7 +283,8 @@ extension NIOSSHHandler: ChannelDuplexHandler {
     /// Re-entered from the KEX future's completion to resume the remainder.
     private func drainBufferedInboundMessages(context: ChannelHandlerContext) {
         do {
-            while !self.keyExchangeFutureInFlight {
+            // A connection that ended (in any handler or callback) processes nothing more.
+            while !self.keyExchangeFutureInFlight, !self.connectionEnded {
                 self.processingInboundMessage = true
                 let next: SSHConnectionStateMachine.StateMachineInboundProcessResult?
                 do {
@@ -274,21 +294,21 @@ extension NIOSSHHandler: ChannelDuplexHandler {
                         loop: context.eventLoop
                     )
                 }
-                // The connection ended inside that message's processing: its pending sign is cancelled now,
-                // and neither that message's result nor anything buffered behind it is processed.
+                // The connection ended inside that message's processing: neither that message's result nor
+                // anything buffered behind it is processed, and the teardown runs now.
                 if self.connectionEnded {
-                    self.cancelPendingUserAuthSign()
-                    break
+                    self.tearDownIfDeferred(context: context)
+                    return
                 }
                 guard let result = next else { break }
                 try self.processInboundMessageResult(result, context: context)
             }
         } catch {
-            if self.connectionEnded {
-                self.cancelPendingUserAuthSign()
-            }
+            self.tearDownIfDeferred(context: context)
             context.fireErrorCaught(error)
+            return
         }
+        guard !self.connectionEnded else { return }
 
         // A completed rekey returns the connection to a rekeyable state; wake
         // any callers blocked in `rekey()` waiting for the window to close.
@@ -550,6 +570,8 @@ extension NIOSSHHandler {
             if let unknownPromise {
                 // The promise is created a few lines above on the context's event loop, so this is safe.
                 unknownPromise.futureResult.assumeIsolatedUnsafeUnchecked().whenComplete { result in
+                    // A reply the delegate gives after the connection ended is never sent.
+                    guard !self.connectionEnded else { return }
                     do {
                         switch result {
                         case .success(let buffer):
@@ -630,7 +652,8 @@ extension NIOSSHHandler {
 
         // The promise is created a few lines above on the context's event loop, so this is safe.
         responsePromise.futureResult.assumeIsolatedUnsafeUnchecked().whenComplete { result in
-            guard message.wantReply else {
+            // A reply the delegate gives after the connection ended is never sent.
+            guard message.wantReply, !self.connectionEnded else {
                 // Nothing to do.
                 return
             }
@@ -723,7 +746,7 @@ extension NIOSSHHandler {
     /// Accrue transferred bytes; install the time-task lazily on first I/O; rekey if a
     /// threshold is reached and the connection is currently rekeyable.
     private func considerRekey(transferredBytes: Int, context: ChannelHandlerContext) {
-        guard self.rekeyController != nil else { return }
+        guard self.rekeyController != nil, !self.connectionEnded else { return }
         self.installRekeyTimerIfNeeded(context: context)
         let crossed = self.rekeyController!.recordBytes(transferredBytes)
         if crossed, self.stateMachine.canRekey {
