@@ -2023,7 +2023,6 @@ class EndToEndTests: XCTestCase {
         try self.channel.client.pipeline.syncOperations.addHandler(client.peer, position: .first)
         try self.channel.activate()
         try self.channel.interactInMemory()
-        XCTAssertEqual(client.signer.snapshot.calls, 1)
         return client
     }
 
@@ -2032,6 +2031,7 @@ class EndToEndTests: XCTestCase {
         client.signer.release()
         self.wait(for: [client.finished], timeout: 30)
         self.channel.run()
+        XCTAssertEqual(client.signer.snapshot.calls, 1)
         XCTAssertTrue(client.signer.snapshot.sawCancellation)
     }
 
