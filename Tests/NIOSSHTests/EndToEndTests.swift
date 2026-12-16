@@ -2194,6 +2194,7 @@ class EndToEndTests: XCTestCase {
         XCTAssertNoThrow(try self.channel.deliverClientOutbound())  // client KEXINIT; the server answers its own
         XCTAssertNoThrow(try self.channel.deliverServerOutbound())  // server KEXINIT; the client sends its key share
         XCTAssertNoThrow(try self.channel.deliverClientOutbound())  // the server answers and sends its NEWKEYS
+        self.channel.run()
         self.channel.serverSSHHandler!.disconnect(reason: 11, description: "mid newkeys")
         _ = try? self.channel.interactInMemory()
 
