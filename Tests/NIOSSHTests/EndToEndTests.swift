@@ -200,6 +200,42 @@ final class UserEventExpecter: ChannelInboundHandler {
     }
 }
 
+/// Records, in order, each write, flush and close that passes it toward the transport.
+final class OutboundEventRecorder: ChannelOutboundHandler {
+    typealias OutboundIn = Any
+
+    private(set) var log: [String] = []
+
+    func write(context: ChannelHandlerContext, data: NIOAny, promise: EventLoopPromise<Void>?) {
+        self.log.append("write")
+        context.write(data, promise: promise)
+    }
+
+    func flush(context: ChannelHandlerContext) {
+        self.log.append("flush")
+        context.flush()
+    }
+
+    func close(context: ChannelHandlerContext, mode: CloseMode, promise: EventLoopPromise<Void>?) {
+        self.log.append("close")
+        context.close(mode: mode, promise: promise)
+    }
+}
+
+/// Never answers a user authentication request, so the server stays in user authentication.
+final class HoldingServerAuthDelegate: NIOSSHServerUserAuthenticationDelegate {
+    private(set) var held: [EventLoopPromise<NIOSSHUserAuthenticationOutcome>] = []
+
+    let supportedAuthenticationMethods: NIOSSHAvailableUserAuthenticationMethods = .all
+
+    func requestReceived(
+        request: NIOSSHUserAuthenticationRequest,
+        responsePromise: EventLoopPromise<NIOSSHUserAuthenticationOutcome>
+    ) {
+        self.held.append(responsePromise)
+    }
+}
+
 /// Accumulates the plaintext payload of every `.channel`-type `SSHChannelData` read on
 /// a child channel, in order. Used by the cross-rekey data-flow test to prove all bytes
 /// arrive intact across a mid-stream rekey.
@@ -1879,5 +1915,124 @@ class EndToEndTests: XCTestCase {
             [NIOSSHRemoteDisconnect(reason: 11, description: "Too many authentication failures")]
         )
         XCTAssertFalse(self.channel.client.isActive)
+    }
+
+    // MARK: Sending DISCONNECT
+
+    /// The server's DISCONNECT goes out while the client's login is unanswered: the client hears the reason
+    /// and text, and the server closes after the write is flushed.
+    func testDisconnectDuringUserAuthenticationReachesThePeer() throws {
+        var harness = TestHarness()
+        let holding = HoldingServerAuthDelegate()
+        harness.serverAuthDelegate = holding
+        let events = UserEventExpecter()
+        let outbound = OutboundEventRecorder()
+
+        XCTAssertNoThrow(try self.channel.configureWithHarness(harness))
+        XCTAssertNoThrow(try self.channel.client.pipeline.syncOperations.addHandler(events))
+        XCTAssertNoThrow(try self.channel.server.pipeline.syncOperations.addHandler(outbound, position: .first))
+        XCTAssertNoThrow(try self.channel.activate())
+        XCTAssertNoThrow(try self.channel.interactInMemory())
+        XCTAssertEqual(holding.held.count, 1)
+
+        let mark = outbound.log.count
+        self.channel.serverSSHHandler!.disconnect(reason: 11, description: "going away")
+        XCTAssertEqual(Array(outbound.log[mark...]), ["write", "flush", "close"])
+        XCTAssertFalse(self.channel.server.isActive)
+        _ = try? self.channel.interactInMemory()
+
+        let disconnects = events.userEvents.compactMap { $0 as? NIOSSHRemoteDisconnect }
+        XCTAssertEqual(disconnects, [NIOSSHRemoteDisconnect(reason: 11, description: "going away")])
+        XCTAssertFalse(self.channel.client.isActive)
+        for promise in holding.held { promise.succeed(.failure) }
+    }
+
+    /// After user authentication the client sends DISCONNECT; nothing is written after it, not the child
+    /// channel's data and not a new channel's open, and the server hears the reason and text.
+    func testDisconnectAfterAuthenticationIsTheLastWrite() throws {
+        let events = UserEventExpecter()
+        XCTAssertNoThrow(try self.channel.configureWithHarness(TestHarness()))
+        XCTAssertNoThrow(try self.channel.server.pipeline.syncOperations.addHandler(events))
+        XCTAssertNoThrow(try self.channel.activate())
+        XCTAssertNoThrow(try self.channel.interactInMemory())
+        let child = try self.channel.createNewChannel()
+        XCTAssertNoThrow(try self.channel.interactInMemory())
+
+        self.channel.clientSSHHandler!.disconnect(reason: 11, description: "done")
+        let childWrite = child.writeAndFlush(
+            SSHChannelData(type: .channel, data: .byteBuffer(ByteBuffer(string: "x")))
+        )
+        let created = self.channel.client.eventLoop.makePromise(of: Channel.self)
+        self.channel.clientSSHHandler!.createChannel(created) { channel, _ in
+            channel.eventLoop.makeSucceededFuture(())
+        }
+        self.channel.run()
+        XCTAssertThrowsError(try childWrite.wait())
+        XCTAssertThrowsError(try created.futureResult.wait())
+
+        let frame = try self.channel.client.readOutbound(as: IOData.self)
+        XCTAssertNotNil(frame)
+        XCTAssertNil(try self.channel.client.readOutbound(as: IOData.self))
+        if let frame { _ = try? self.channel.server.writeInbound(frame) }
+        self.channel.run()
+
+        let disconnects = events.userEvents.compactMap { $0 as? NIOSSHRemoteDisconnect }
+        XCTAssertEqual(disconnects, [NIOSSHRemoteDisconnect(reason: 11, description: "done")])
+        XCTAssertFalse(self.channel.client.isActive)
+        XCTAssertFalse(self.channel.server.isActive)
+    }
+
+    /// A second call, and a call on the closed connection, write nothing and close nothing more.
+    func testSecondDisconnectAndDisconnectAfterCloseDoNothing() throws {
+        let outbound = OutboundEventRecorder()
+        XCTAssertNoThrow(try self.channel.configureWithHarness(TestHarness()))
+        XCTAssertNoThrow(try self.channel.client.pipeline.syncOperations.addHandler(outbound, position: .first))
+        XCTAssertNoThrow(try self.channel.activate())
+        XCTAssertNoThrow(try self.channel.interactInMemory())
+        let handler = self.channel.clientSSHHandler!
+
+        let mark = outbound.log.count
+        handler.disconnect(reason: 11, description: "first")
+        handler.disconnect(reason: 2, description: "second")
+        self.channel.run()
+        XCTAssertFalse(self.channel.client.isActive)
+        handler.disconnect(reason: 2, description: "after close")
+        self.channel.run()
+        XCTAssertEqual(Array(outbound.log[mark...]), ["write", "flush", "close"])
+        _ = try? self.channel.interactInMemory()
+    }
+
+    /// Before the first key exchange is done no DISCONNECT is written: the channel closes at once.
+    func testDisconnectBeforeFirstKeyExchangeClosesWithoutWriting() throws {
+        let outbound = OutboundEventRecorder()
+        XCTAssertNoThrow(try self.channel.configureWithHarness(TestHarness()))
+        XCTAssertNoThrow(try self.channel.client.pipeline.syncOperations.addHandler(outbound, position: .first))
+        XCTAssertNoThrow(try self.channel.activate())
+        XCTAssertNotNil(try self.channel.client.readOutbound(as: IOData.self))  // the version line
+
+        let mark = outbound.log.count
+        self.channel.clientSSHHandler!.disconnect(reason: 11, description: "too early")
+        self.channel.run()
+        XCTAssertEqual(Array(outbound.log[mark...]), ["close"])
+        XCTAssertNil(try self.channel.client.readOutbound(as: IOData.self))
+        XCTAssertFalse(self.channel.client.isActive)
+        _ = try self.channel.server.readOutbound(as: IOData.self)  // the server's version line, never read
+    }
+
+    /// A long description is cut at a scalar boundary to the bound, so the peer reads valid UTF-8.
+    func testDisconnectDescriptionIsBoundedAtAScalarBoundary() throws {
+        let events = UserEventExpecter()
+        XCTAssertNoThrow(try self.channel.configureWithHarness(TestHarness()))
+        XCTAssertNoThrow(try self.channel.server.pipeline.syncOperations.addHandler(events))
+        XCTAssertNoThrow(try self.channel.activate())
+        XCTAssertNoThrow(try self.channel.interactInMemory())
+
+        // 600 two-byte scalars: 1200 bytes, cut to 1022 so no scalar is split at the 1023-byte bound.
+        self.channel.clientSSHHandler!.disconnect(reason: 11, description: String(repeating: "\u{E9}", count: 600))
+        _ = try? self.channel.interactInMemory()
+
+        let disconnects = events.userEvents.compactMap { $0 as? NIOSSHRemoteDisconnect }
+        XCTAssertEqual(disconnects.map(\.description), [String(repeating: "\u{E9}", count: 511)])
+        XCTAssertEqual(NIOSSHHandler.maximumDisconnectDescriptionLength, 1023)
     }
 }
