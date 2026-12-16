@@ -1104,6 +1104,123 @@ final class SSHConnectionStateMachineTests: XCTestCase {
         XCTAssertEqual(server._testOnlyInboundSequenceNumber, 0, "server inbound seqno reset after rekey NEWKEYS")
     }
 
+    /// Which state allows a DISCONNECT, checked in every state a connection, a rekey and a DISCONNECT pass
+    /// through on either side: only once this side has sent its first NEWKEYS, and never after a DISCONNECT.
+    func testCanSendDisconnectInEveryState() throws {
+        let allocator = ByteBufferAllocator()
+        let loop = EmbeddedEventLoop()
+        var client = SSHConnectionStateMachine(
+            role: .client(
+                .init(userAuthDelegate: InfinitePasswordDelegate(), serverAuthDelegate: AcceptAllHostKeysDelegate())
+            )
+        )
+        var server = SSHConnectionStateMachine(
+            role: .server(
+                .init(
+                    hostKeys: [NIOSSHPrivateKey(ed25519Key: .init())],
+                    userAuthDelegate: DenyThenAcceptDelegate(messagesToDeny: 1)
+                )
+            )
+        )
+        var seen: [String: Bool] = [:]
+        func note(_ machine: SSHConnectionStateMachine) {
+            let name = machine._testOnlyStateName
+            if let earlier = seen[name] {
+                XCTAssertEqual(earlier, machine.canSendDisconnect, name)
+            }
+            seen[name] = machine.canSendDisconnect
+        }
+
+        note(client)
+        note(server)
+        var toServer = client.start().map(Array.init) ?? []
+        var toClient = server.start().map(Array.init) ?? []
+        try self.exchangeUntilQuiet(&toServer, &client, &toClient, &server, allocator, loop, note)
+        XCTAssertTrue(client.isActive)
+        XCTAssertTrue(server.isActive)
+
+        var rekey = allocator.buffer(capacity: 1024)
+        XCTAssertNoThrow(try client.beginRekeying(buffer: &rekey, allocator: allocator, loop: loop))
+        note(client)
+        toClient = try self.receive(&rekey, into: &server, allocator, loop, note)
+        try self.exchangeUntilQuiet(&toServer, &client, &toClient, &server, allocator, loop, note)
+        XCTAssertTrue(client.isActive)
+        XCTAssertTrue(server.isActive)
+
+        toServer = [.disconnect(.init(reason: 11, description: "done", tag: ""))]
+        try self.exchangeUntilQuiet(&toServer, &client, &toClient, &server, allocator, loop, note)
+
+        XCTAssertEqual(
+            seen,
+            [
+                "idle": false, "sentVersion": false, "keyExchange": false, "receivedNewKeys": false,
+                "sentNewKeys": true, "userAuthentication": true, "active": true,
+                "receivedKexInitWhenActive": true, "sentKexInitWhenActive": true, "rekeying": true,
+                "rekeyingReceivedNewKeysState": true, "rekeyingSentNewKeysState": true,
+                "receivedDisconnect": false, "sentDisconnect": false,
+            ]
+        )
+    }
+
+    /// Writes each side's queued messages and hands them to the other side, one message at a time, until
+    /// neither side has anything to send, calling `note` after every step either side takes.
+    private func exchangeUntilQuiet(
+        _ toServer: inout [SSHMessage],
+        _ client: inout SSHConnectionStateMachine,
+        _ toClient: inout [SSHMessage],
+        _ server: inout SSHConnectionStateMachine,
+        _ allocator: ByteBufferAllocator,
+        _ loop: EmbeddedEventLoop,
+        _ note: (SSHConnectionStateMachine) -> Void
+    ) throws {
+        while !toServer.isEmpty || !toClient.isEmpty {
+            var fromClient = allocator.buffer(capacity: 1024)
+            for message in toServer {
+                try client.processOutboundMessage(message, buffer: &fromClient, allocator: allocator, loop: loop)
+                note(client)
+            }
+            var fromServer = allocator.buffer(capacity: 1024)
+            for message in toClient {
+                try server.processOutboundMessage(message, buffer: &fromServer, allocator: allocator, loop: loop)
+                note(server)
+            }
+            toClient = try self.receive(&fromClient, into: &server, allocator, loop, note)
+            toServer = try self.receive(&fromServer, into: &client, allocator, loop, note)
+        }
+    }
+
+    /// Feeds `bytes` to `receiver` and processes them one message at a time; returns the messages it answers.
+    private func receive(
+        _ bytes: inout ByteBuffer,
+        into receiver: inout SSHConnectionStateMachine,
+        _ allocator: ByteBufferAllocator,
+        _ loop: EmbeddedEventLoop,
+        _ note: (SSHConnectionStateMachine) -> Void
+    ) throws -> [SSHMessage] {
+        receiver.bufferInboundData(&bytes)
+        var answers: [SSHMessage] = []
+        while let result = try receiver.processInboundMessage(allocator: allocator, loop: loop) {
+            note(receiver)
+            switch result {
+            case .emitMessage(let messages):
+                answers.append(contentsOf: messages)
+            case .possibleFutureMessage(let future):
+                let produced = NIOLoopBoundBox<SSHMultiMessage?>(nil, eventLoop: loop)
+                future.whenComplete { result in
+                    switch result {
+                    case .success(let messages): produced.value = messages
+                    case .failure(let error): XCTFail("Unexpected error in delayed message production: \(error)")
+                    }
+                }
+                loop.run()
+                answers.append(contentsOf: produced.value.map(Array.init) ?? [])
+            case .forwardToMultiplexer, .globalRequestResponse, .globalRequest, .disconnect, .noMessage, .event:
+                ()
+            }
+        }
+        return answers
+    }
+
     /// Build a client/server pair that both advertise compression. Default negotiation
     /// (`["zlib@openssh.com", "zlib", "none"]` on both sides) selects `.zlibDelayed`.
     private func compressionEnabledPair() -> (SSHConnectionStateMachine, SSHConnectionStateMachine) {

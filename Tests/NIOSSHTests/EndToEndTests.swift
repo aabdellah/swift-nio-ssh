@@ -71,6 +71,22 @@ class BackToBackEmbeddedChannel {
         }
     }
 
+    /// Hands everything the client wrote so far to the server, once, without the server's answers.
+    func deliverClientOutbound() throws {
+        self.loop.run()
+        while let frame = try self.client.readOutbound(as: IOData.self) {
+            try self.server.writeInbound(frame)
+        }
+    }
+
+    /// Hands everything the server wrote so far to the client, once, without the client's answers.
+    func deliverServerOutbound() throws {
+        self.loop.run()
+        while let frame = try self.server.readOutbound(as: IOData.self) {
+            try self.client.writeInbound(frame)
+        }
+    }
+
     func advanceTime(by increment: TimeAmount) {
         self.loop.advanceTime(by: increment)
     }
@@ -171,9 +187,13 @@ final class ConnectionEndRecorder: ChannelInboundHandler {
 
     private(set) var log: [String] = []
 
+    /// Called when the peer's DISCONNECT arrives, after it is recorded.
+    var onRemoteDisconnect: (() -> Void)?
+
     func userInboundEventTriggered(context: ChannelHandlerContext, event: Any) {
         if event is NIOSSHRemoteDisconnect {
             self.log.append("disconnect")
+            self.onRemoteDisconnect?()
         }
         context.fireUserInboundEventTriggered(event)
     }
@@ -206,8 +226,15 @@ final class OutboundEventRecorder: ChannelOutboundHandler {
 
     private(set) var log: [String] = []
 
+    /// When set, every write is recorded and failed here instead of passed on.
+    var failWrites = false
+
     func write(context: ChannelHandlerContext, data: NIOAny, promise: EventLoopPromise<Void>?) {
         self.log.append("write")
+        if self.failWrites {
+            promise?.fail(ChannelError.ioOnClosedChannel)
+            return
+        }
         context.write(data, promise: promise)
     }
 
@@ -2128,5 +2155,113 @@ class EndToEndTests: XCTestCase {
         XCTAssertEqual(mark.map { Array(outbound.log[$0...]) }, ["close"])
         XCTAssertFalse(self.channel.client.isActive)
         XCTAssertEqual(serverAuth.requests, 0)
+    }
+
+    /// A DISCONNECT sent between the two KEXINITs of a rekey goes out under the keys in use; the peer reads
+    /// its reason and text.
+    func testDisconnectBetweenTheKexInitsOfARekeyReachesThePeer() throws {
+        let events = UserEventExpecter()
+        XCTAssertNoThrow(try self.channel.configureWithHarness(TestHarness()))
+        XCTAssertNoThrow(try self.channel.server.pipeline.syncOperations.addHandler(events))
+        XCTAssertNoThrow(try self.channel.activate())
+        XCTAssertNoThrow(try self.channel.interactInMemory())
+
+        XCTAssertNoThrow(try self.channel.clientSSHHandler!._rekey())  // the client's KEXINIT, not yet read
+        self.channel.clientSSHHandler!.disconnect(reason: 11, description: "mid kexinit")
+        _ = try? self.channel.interactInMemory()
+
+        let disconnects = events.userEvents.compactMap { $0 as? NIOSSHRemoteDisconnect }
+        XCTAssertEqual(disconnects, [NIOSSHRemoteDisconnect(reason: 11, description: "mid kexinit")])
+        XCTAssertFalse(self.channel.client.isActive)
+        XCTAssertFalse(self.channel.server.isActive)
+    }
+
+    /// A DISCONNECT the server sends after its NEWKEYS of a rekey, before the client's NEWKEYS, goes out under
+    /// the new keys; the client reads its reason and text.
+    func testDisconnectBetweenTheNewKeysOfARekeyReachesThePeer() throws {
+        let events = UserEventExpecter()
+        XCTAssertNoThrow(try self.channel.configureWithHarness(TestHarness()))
+        XCTAssertNoThrow(try self.channel.client.pipeline.syncOperations.addHandler(events))
+        XCTAssertNoThrow(try self.channel.activate())
+        XCTAssertNoThrow(try self.channel.interactInMemory())
+
+        XCTAssertNoThrow(try self.channel.clientSSHHandler!._rekey())
+        XCTAssertNoThrow(try self.channel.deliverClientOutbound())  // client KEXINIT; the server answers its own
+        XCTAssertNoThrow(try self.channel.deliverServerOutbound())  // server KEXINIT; the client sends its key share
+        XCTAssertNoThrow(try self.channel.deliverClientOutbound())  // the server answers and sends its NEWKEYS
+        self.channel.serverSSHHandler!.disconnect(reason: 11, description: "mid newkeys")
+        _ = try? self.channel.interactInMemory()
+
+        let disconnects = events.userEvents.compactMap { $0 as? NIOSSHRemoteDisconnect }
+        XCTAssertEqual(disconnects, [NIOSSHRemoteDisconnect(reason: 11, description: "mid newkeys")])
+        XCTAssertFalse(self.channel.client.isActive)
+        XCTAssertFalse(self.channel.server.isActive)
+    }
+
+    /// A global request still waiting for its answer fails when the connection ends with a DISCONNECT.
+    func testDisconnectFailsAPendingGlobalRequest() throws {
+        XCTAssertNoThrow(try self.channel.configureWithHarness(TestHarness()))
+        XCTAssertNoThrow(try self.channel.activate())
+        XCTAssertNoThrow(try self.channel.interactInMemory())
+
+        let err = NIOLoopBoundBox<Error?>(nil, eventLoop: self.channel.client.eventLoop)
+        let promise = self.channel.client.eventLoop.makePromise(of: GlobalRequest.TCPForwardingResponse?.self)
+        promise.futureResult.whenFailure { error in err.value = error }
+        self.channel.clientSSHHandler!.sendTCPForwardingRequest(
+            .listen(host: "localhost", port: 1234),
+            promise: promise
+        )
+        XCTAssertNil(err.value)
+
+        self.channel.clientSSHHandler!.disconnect(reason: 11, description: "done")
+        _ = try? self.channel.interactInMemory()
+        XCTAssertEqual(err.value as? ChannelError, .eof)
+        XCTAssertFalse(self.channel.client.isActive)
+    }
+
+    /// A DISCONNECT whose write fails still closes the connection, and the write's error is not fired.
+    func testDisconnectWhoseWriteFailsStillCloses() throws {
+        let outbound = OutboundEventRecorder()
+        let ends = ConnectionEndRecorder()
+        XCTAssertNoThrow(try self.channel.configureWithHarness(TestHarness()))
+        XCTAssertNoThrow(try self.channel.client.pipeline.syncOperations.addHandler(outbound, position: .first))
+        XCTAssertNoThrow(try self.channel.client.pipeline.syncOperations.addHandler(ends))
+        XCTAssertNoThrow(try self.channel.activate())
+        XCTAssertNoThrow(try self.channel.interactInMemory())
+
+        let mark = outbound.log.count
+        outbound.failWrites = true
+        self.channel.clientSSHHandler!.disconnect(reason: 11, description: "lost")
+        self.channel.run()
+        XCTAssertEqual(Array(outbound.log[mark...]), ["write", "flush", "close"])
+        XCTAssertFalse(self.channel.client.isActive)
+        XCTAssertEqual(ends.log, ["inactive"])
+        _ = try? self.channel.interactInMemory()
+    }
+
+    /// A call made when the peer's DISCONNECT arrives writes nothing: a DISCONNECT already went the other way.
+    func testDisconnectAfterThePeersDisconnectDoesNothing() throws {
+        var harness = TestHarness()
+        harness.serverAuthDelegate = DenyAllServerAuthDelegate()
+        harness.serverMaxAuthAttempts = 1
+        let outbound = OutboundEventRecorder()
+        let ends = ConnectionEndRecorder()
+
+        XCTAssertNoThrow(try self.channel.configureWithHarness(harness))
+        XCTAssertNoThrow(try self.channel.client.pipeline.syncOperations.addHandler(outbound, position: .first))
+        XCTAssertNoThrow(try self.channel.client.pipeline.syncOperations.addHandler(ends))
+        let handler = self.channel.clientSSHHandler!
+        var mark: Int?
+        ends.onRemoteDisconnect = {
+            mark = outbound.log.count
+            handler.disconnect(reason: 11, description: "too late")
+        }
+        XCTAssertNoThrow(try self.channel.activate())
+        _ = try? self.channel.interactInMemory()
+
+        XCTAssertNotNil(mark)
+        XCTAssertEqual(mark.map { Array(outbound.log[$0...]).filter { $0 == "write" } }, [])
+        XCTAssertEqual(ends.log, ["disconnect", "inactive"])
+        XCTAssertFalse(self.channel.client.isActive)
     }
 }

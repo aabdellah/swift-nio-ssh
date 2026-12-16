@@ -1426,6 +1426,26 @@ extension SSHConnectionStateMachine {
         }
     }
 
+    /// Test-only: the name of the current state.
+    var _testOnlyStateName: String {
+        switch self.state {
+        case .idle: return "idle"
+        case .sentVersion: return "sentVersion"
+        case .keyExchange: return "keyExchange"
+        case .sentNewKeys: return "sentNewKeys"
+        case .receivedNewKeys: return "receivedNewKeys"
+        case .userAuthentication: return "userAuthentication"
+        case .active: return "active"
+        case .receivedKexInitWhenActive: return "receivedKexInitWhenActive"
+        case .sentKexInitWhenActive: return "sentKexInitWhenActive"
+        case .rekeying: return "rekeying"
+        case .rekeyingReceivedNewKeysState: return "rekeyingReceivedNewKeysState"
+        case .rekeyingSentNewKeysState: return "rekeyingSentNewKeysState"
+        case .receivedDisconnect: return "receivedDisconnect"
+        case .sentDisconnect: return "sentDisconnect"
+        }
+    }
+
     /// Test-only: the outbound packet sequence number while active. Used by strict-KEX
     /// rekey tests to assert the sequence number was reset after a re-key's NEWKEYS.
     var _testOnlyOutboundSequenceNumber: UInt32? {
