@@ -97,6 +97,9 @@ public final class NIOSSHHandler {
     /// connection that goes on is not supported: the state machine is being changed there.
     private var processingInboundMessage = false
 
+    /// The DISCONNECT a delegate asked for while an inbound message was processed, sent when it returns.
+    private var deferredDisconnect: SSHMessage.DisconnectMessage?
+
     /// Set when `channelInactive` arrived while an inbound message was being processed: the inbound pump runs
     /// the teardown once that processing returns.
     private var teardownAfterProcessing = false
@@ -329,6 +332,7 @@ extension NIOSSHHandler: ChannelDuplexHandler {
                 // The connection ended inside that message's processing: neither that message's result nor
                 // anything buffered behind it is processed, and the teardown runs now.
                 if self.connectionEnded {
+                    self.sendDeferredDisconnect(context: context)
                     self.tearDownIfDeferred(context: context)
                     return
                 }
@@ -338,6 +342,7 @@ extension NIOSSHHandler: ChannelDuplexHandler {
         } catch {
             // A throw does not end the connection by itself: a live connection still wakes its rekey waiters
             // and replays its buffered writes below.
+            self.sendDeferredDisconnect(context: context)
             self.tearDownIfDeferred(context: context)
             context.fireErrorCaught(error)
         }
@@ -950,28 +955,56 @@ extension NIOSSHHandler {
     ///   written and the channel closes at once.
     /// - During a rekey the message goes out under the keys in use, as RFC 4253 §7.1 allows.
     /// - A second call, a call after the peer's DISCONNECT, or a call on a closed connection does nothing.
+    /// - Called by a delegate while this handler processes an inbound message (a server's authentication
+    ///   request, a client's offer, a host key check), the connection ends at once and the message is sent when
+    ///   that processing returns. Nothing is written before it, the pending authentication answer included.
     ///
     /// The close is a full close. A handler below this one that refuses a full close keeps the channel open,
-    /// but this handler writes nothing more on it.
+    /// but this handler writes nothing more on it, and the promises still waiting settle only when the channel
+    /// goes inactive or the handler is removed. A failed write of the message still closes; its error is not
+    /// fired through the pipeline.
     ///
-    /// Call it on the channel's event loop.
+    /// It must be called on the channel's event loop; another thread traps.
     ///
     /// - Parameters:
     ///   - reason: the RFC 4253 §11.1 reason code, such as 11 (`SSH_DISCONNECT_BY_APPLICATION`).
     ///   - description: the text the peer receives. It is cut at a Unicode scalar boundary to at most
     ///     `maximumDisconnectDescriptionLength` UTF-8 bytes, so it is always valid UTF-8.
     public func disconnect(reason: UInt32, description: String) {
-        guard let context = self.context, !self.connectionEnded, !self.stateMachine.disconnected else { return }
-        self.connectionEnded = true
-        guard self.stateMachine.canSendDisconnect else {
-            context.close(mode: .all, promise: nil)
-            return
-        }
+        guard let context = self.context else { return }
+        context.eventLoop.preconditionInEventLoop()
+        guard !self.connectionEnded else { return }
         let message = SSHMessage.DisconnectMessage(
             reason: reason,
             description: Self.boundedDisconnectDescription(description),
             tag: ""
         )
+        self.connectionEnded = true
+        // A delegate called while an inbound message is processed must not reach the state machine: the
+        // processing loop sends this once that message's processing returns, and nothing else before it.
+        if self.processingInboundMessage {
+            self.deferredDisconnect = message
+            return
+        }
+        self.sendDisconnect(message, context: context)
+    }
+
+    /// Sends the DISCONNECT a delegate asked for while an inbound message was processed, once.
+    private func sendDeferredDisconnect(context: ChannelHandlerContext) {
+        guard let message = self.deferredDisconnect else { return }
+        self.deferredDisconnect = nil
+        self.sendDisconnect(message, context: context)
+    }
+
+    /// Writes `message`, flushes it and closes once the write completes; closes at once when no DISCONNECT may
+    /// be sent yet, and does nothing once a DISCONNECT went either way. A failed write still closes; its error
+    /// is not fired through the pipeline, as the connection is being ended on purpose.
+    private func sendDisconnect(_ message: SSHMessage.DisconnectMessage, context: ChannelHandlerContext) {
+        guard !self.stateMachine.disconnected else { return }
+        guard self.stateMachine.canSendDisconnect else {
+            context.close(mode: .all, promise: nil)
+            return
+        }
         let written = context.eventLoop.makePromise(of: Void.self)
         written.futureResult.assumeIsolatedUnsafeUnchecked().whenComplete { _ in
             context.close(mode: .all, promise: nil)
