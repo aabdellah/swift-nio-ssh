@@ -307,6 +307,8 @@ final class ExpectPublicKeyAuth: NIOSSHServerUserAuthenticationDelegate {
 /// client does. NIO runs that close on the spot, inside the handler's inbound processing.
 final class CloseInsideRequestServerAuth: NIOSSHServerUserAuthenticationDelegate {
     var channel: Channel?
+    /// Ends the connection in place of the close (a DISCONNECT through the handler), inside the same call.
+    var endInstead: (() -> Void)?
     private(set) var requests = 0
 
     let supportedAuthenticationMethods: NIOSSHAvailableUserAuthenticationMethods = .all
@@ -316,7 +318,7 @@ final class CloseInsideRequestServerAuth: NIOSSHServerUserAuthenticationDelegate
         responsePromise: EventLoopPromise<NIOSSHUserAuthenticationOutcome>
     ) {
         self.requests += 1
-        self.channel?.close(promise: nil)
+        if let endInstead { endInstead() } else { self.channel?.close(promise: nil) }
         responsePromise.succeed(.failure)
     }
 }
@@ -324,6 +326,8 @@ final class CloseInsideRequestServerAuth: NIOSSHServerUserAuthenticationDelegate
 /// Closes its own channel while it is asked for an offer, then offers a password anyway.
 final class CloseInsideOfferClientAuth: NIOSSHClientUserAuthenticationDelegate {
     var channel: Channel?
+    /// Ends the connection in place of the close (a DISCONNECT through the handler), inside the same call.
+    var endInstead: (() -> Void)?
     private(set) var asked = 0
 
     func nextAuthenticationType(
@@ -331,7 +335,7 @@ final class CloseInsideOfferClientAuth: NIOSSHClientUserAuthenticationDelegate {
         nextChallengePromise: EventLoopPromise<NIOSSHUserAuthenticationOffer?>
     ) {
         self.asked += 1
-        self.channel?.close(promise: nil)
+        if let endInstead { endInstead() } else { self.channel?.close(promise: nil) }
         nextChallengePromise.succeed(
             NIOSSHUserAuthenticationOffer(username: "foo", serviceName: "", offer: .password(.init(password: "bar")))
         )
@@ -341,11 +345,13 @@ final class CloseInsideOfferClientAuth: NIOSSHClientUserAuthenticationDelegate {
 /// Closes its own channel while it validates the host key, then trusts the key anyway.
 final class CloseInsideHostKeyValidation: NIOSSHClientServerAuthenticationDelegate {
     var channel: Channel?
+    /// Ends the connection in place of the close (a DISCONNECT through the handler), inside the same call.
+    var endInstead: (() -> Void)?
     private(set) var validations = 0
 
     func validateHostKey(hostKey: NIOSSHPublicKey, validationCompletePromise: EventLoopPromise<Void>) {
         self.validations += 1
-        self.channel?.close(promise: nil)
+        if let endInstead { endInstead() } else { self.channel?.close(promise: nil) }
         validationCompletePromise.succeed(())
     }
 }
@@ -2034,5 +2040,93 @@ class EndToEndTests: XCTestCase {
         let disconnects = events.userEvents.compactMap { $0 as? NIOSSHRemoteDisconnect }
         XCTAssertEqual(disconnects.map(\.description), [String(repeating: "\u{E9}", count: 511)])
         XCTAssertEqual(NIOSSHHandler.maximumDisconnectDescriptionLength, 1023)
+    }
+
+    /// A server's auth delegate may send DISCONNECT inside `requestReceived`, the natural place to end a
+    /// connection on policy. It does not trap, the client hears the reason, and the DISCONNECT is the only
+    /// write after the call: the auth answer the delegate gives after it is never sent.
+    func testAServerAuthDelegateDisconnectingInsideARequestSendsOnlyTheDisconnect() throws {
+        let serverAuth = CloseInsideRequestServerAuth()
+        var harness = TestHarness()
+        harness.serverAuthDelegate = serverAuth
+        let events = UserEventExpecter()
+        let outbound = OutboundEventRecorder()
+
+        XCTAssertNoThrow(try self.channel.configureWithHarness(harness))
+        XCTAssertNoThrow(try self.channel.client.pipeline.syncOperations.addHandler(events))
+        XCTAssertNoThrow(try self.channel.server.pipeline.syncOperations.addHandler(outbound, position: .first))
+        let handler = self.channel.serverSSHHandler!
+        var mark: Int?
+        serverAuth.endInstead = {
+            mark = outbound.log.count
+            handler.disconnect(reason: 11, description: "policy")
+        }
+        XCTAssertNoThrow(try self.channel.activate())
+        _ = try? self.channel.interactInMemory()
+
+        XCTAssertEqual(serverAuth.requests, 1)
+        XCTAssertEqual(mark.map { Array(outbound.log[$0...]) }, ["write", "flush", "close"])
+        XCTAssertFalse(self.channel.server.isActive)
+        let disconnects = events.userEvents.compactMap { $0 as? NIOSSHRemoteDisconnect }
+        XCTAssertEqual(disconnects, [NIOSSHRemoteDisconnect(reason: 11, description: "policy")])
+        XCTAssertFalse(self.channel.client.isActive)
+    }
+
+    /// The client's auth delegate may send DISCONNECT while it is asked for an offer: no trap, the server
+    /// hears the reason, and the offer the delegate gives after it never goes out.
+    func testAClientAuthDelegateDisconnectingWhileAskedForAnOfferSendsOnlyTheDisconnect() throws {
+        let clientAuth = CloseInsideOfferClientAuth()
+        let serverAuth = CloseInsideRequestServerAuth()
+        var harness = TestHarness()
+        harness.clientAuthDelegate = clientAuth
+        harness.serverAuthDelegate = serverAuth
+        let events = UserEventExpecter()
+        let outbound = OutboundEventRecorder()
+
+        XCTAssertNoThrow(try self.channel.configureWithHarness(harness))
+        XCTAssertNoThrow(try self.channel.server.pipeline.syncOperations.addHandler(events))
+        XCTAssertNoThrow(try self.channel.client.pipeline.syncOperations.addHandler(outbound, position: .first))
+        let handler = self.channel.clientSSHHandler!
+        var mark: Int?
+        clientAuth.endInstead = {
+            mark = outbound.log.count
+            handler.disconnect(reason: 11, description: "no offer")
+        }
+        XCTAssertNoThrow(try self.channel.activate())
+        _ = try? self.channel.interactInMemory()
+
+        XCTAssertEqual(clientAuth.asked, 1)
+        XCTAssertEqual(mark.map { Array(outbound.log[$0...]) }, ["write", "flush", "close"])
+        XCTAssertFalse(self.channel.client.isActive)
+        XCTAssertEqual(serverAuth.requests, 0)
+        let disconnects = events.userEvents.compactMap { $0 as? NIOSSHRemoteDisconnect }
+        XCTAssertEqual(disconnects, [NIOSSHRemoteDisconnect(reason: 11, description: "no offer")])
+    }
+
+    /// The client's host-key delegate may call disconnect during the first key exchange: no trap, and since
+    /// this side has not sent its NEWKEYS, nothing is written and the channel closes; no authentication starts.
+    func testAHostKeyDelegateDisconnectingDuringTheKeyExchangeClosesWithoutWriting() throws {
+        let hostKeys = CloseInsideHostKeyValidation()
+        let serverAuth = CloseInsideRequestServerAuth()
+        var harness = TestHarness()
+        harness.clientServerAuthDelegate = hostKeys
+        harness.serverAuthDelegate = serverAuth
+        let outbound = OutboundEventRecorder()
+
+        XCTAssertNoThrow(try self.channel.configureWithHarness(harness))
+        XCTAssertNoThrow(try self.channel.client.pipeline.syncOperations.addHandler(outbound, position: .first))
+        let handler = self.channel.clientSSHHandler!
+        var mark: Int?
+        hostKeys.endInstead = {
+            mark = outbound.log.count
+            handler.disconnect(reason: 11, description: "unknown host")
+        }
+        XCTAssertNoThrow(try self.channel.activate())
+        _ = try? self.channel.interactInMemory()
+
+        XCTAssertEqual(hostKeys.validations, 1)
+        XCTAssertEqual(mark.map { Array(outbound.log[$0...]) }, ["close"])
+        XCTAssertFalse(self.channel.client.isActive)
+        XCTAssertEqual(serverAuth.requests, 0)
     }
 }
