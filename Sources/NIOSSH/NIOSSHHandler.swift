@@ -937,6 +937,68 @@ extension NIOSSHHandler {
 // MARK: Disconnect
 
 extension NIOSSHHandler {
+    /// The longest `description` `disconnect(reason:description:)` sends, in UTF-8 bytes: OpenSSH's
+    /// `sshpkt_disconnect` formats its text into 1024 bytes with the terminating NUL (packet.c).
+    public static let maximumDisconnectDescriptionLength = 1023
+
+    /// Ends the connection with `SSH_MSG_DISCONNECT` (RFC 4253 §11.1): writes the message, flushes it, and closes
+    /// the channel once that write completes. Either role may call it. It takes the road every other
+    /// DISCONNECT this handler sends takes (the state machine's outbound `.disconnect`), so nothing is written
+    /// after it: a later write fails, and channel messages still buffered fail when the channel closes.
+    ///
+    /// - Before this side has sent its first NEWKEYS (the first key exchange is not done), no message is
+    ///   written and the channel closes at once.
+    /// - During a rekey the message goes out under the keys in use, as RFC 4253 §7.1 allows.
+    /// - A second call, a call after the peer's DISCONNECT, or a call on a closed connection does nothing.
+    ///
+    /// The close is a full close. A handler below this one that refuses a full close keeps the channel open,
+    /// but this handler writes nothing more on it.
+    ///
+    /// Call it on the channel's event loop.
+    ///
+    /// - Parameters:
+    ///   - reason: the RFC 4253 §11.1 reason code, such as 11 (`SSH_DISCONNECT_BY_APPLICATION`).
+    ///   - description: the text the peer receives. It is cut at a Unicode scalar boundary to at most
+    ///     `maximumDisconnectDescriptionLength` UTF-8 bytes, so it is always valid UTF-8.
+    public func disconnect(reason: UInt32, description: String) {
+        guard let context = self.context, !self.connectionEnded, !self.stateMachine.disconnected else { return }
+        self.connectionEnded = true
+        guard self.stateMachine.canSendDisconnect else {
+            context.close(mode: .all, promise: nil)
+            return
+        }
+        let message = SSHMessage.DisconnectMessage(
+            reason: reason,
+            description: Self.boundedDisconnectDescription(description),
+            tag: ""
+        )
+        let written = context.eventLoop.makePromise(of: Void.self)
+        written.futureResult.assumeIsolatedUnsafeUnchecked().whenComplete { _ in
+            context.close(mode: .all, promise: nil)
+        }
+        do {
+            try self.writeMessage(SSHMultiMessage(.disconnect(message)), context: context, promise: written)
+        } catch {
+            written.fail(error)
+            return
+        }
+        self.pendingWrite = false
+        context.flush()
+    }
+
+    /// `description` cut at a Unicode scalar boundary to at most `maximumDisconnectDescriptionLength` UTF-8 bytes.
+    static func boundedDisconnectDescription(_ description: String) -> String {
+        guard description.utf8.count > Self.maximumDisconnectDescriptionLength else { return description }
+        var scalars = String.UnicodeScalarView()
+        var length = 0
+        for scalar in description.unicodeScalars {
+            length += UTF8.width(scalar)
+            if length > Self.maximumDisconnectDescriptionLength { break }
+            scalars.append(scalar)
+        }
+        return String(scalars)
+    }
+
     // This function is for testing purposes only.
     internal func _disconnect() throws {
         // As this is test-only there are a bunch of preconditions in here, we don't really mind if we hit them in testing.

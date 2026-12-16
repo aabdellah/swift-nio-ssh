@@ -1402,6 +1402,19 @@ extension SSHConnectionStateMachine {
         }
     }
 
+    /// Whether this side may write `SSH_MSG_DISCONNECT` now: it has sent its first NEWKEYS, so the message goes
+    /// out under negotiated keys, and no DISCONNECT has been sent or received. A rekey in progress does not
+    /// stop it: RFC 4253 §7.1 allows transport messages inside a key exchange.
+    var canSendDisconnect: Bool {
+        switch self.state {
+        case .sentNewKeys, .userAuthentication, .active, .receivedKexInitWhenActive, .sentKexInitWhenActive,
+            .rekeying, .rekeyingReceivedNewKeysState, .rekeyingSentNewKeysState:
+            return true
+        case .idle, .sentVersion, .keyExchange, .receivedNewKeys, .receivedDisconnect, .sentDisconnect:
+            return false
+        }
+    }
+
     /// Like `isActive`, but covers all states past `.active`.
     var hasActivated: Bool {
         switch self.state {
