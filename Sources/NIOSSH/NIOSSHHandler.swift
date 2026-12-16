@@ -954,7 +954,9 @@ extension NIOSSHHandler {
     /// - Before this side has sent its first NEWKEYS (the first key exchange is not done), no message is
     ///   written and the channel closes at once.
     /// - During a rekey the message goes out under the keys in use, as RFC 4253 §7.1 allows.
-    /// - A second call, a call after the peer's DISCONNECT, or a call on a closed connection does nothing.
+    /// - A second call or a call on a closed connection does nothing. A call after a DISCONNECT went either way
+    ///   (the peer's, or this side's own, such as a server's after too many failed logins) writes nothing and
+    ///   closes the channel.
     /// - Called by a delegate while this handler processes an inbound message (a server's authentication
     ///   request, a client's offer, a host key check), the connection ends at once and the message is sent when
     ///   that processing returns. Nothing is written before it, the pending authentication answer included.
@@ -997,11 +999,10 @@ extension NIOSSHHandler {
     }
 
     /// Writes `message`, flushes it and closes once the write completes; closes at once when no DISCONNECT may
-    /// be sent yet, and does nothing once a DISCONNECT went either way. A failed write still closes; its error
+    /// be sent yet, and only closes once a DISCONNECT went either way. A failed write still closes; its error
     /// is not fired through the pipeline, as the connection is being ended on purpose.
     private func sendDisconnect(_ message: SSHMessage.DisconnectMessage, context: ChannelHandlerContext) {
-        guard !self.stateMachine.disconnected else { return }
-        guard self.stateMachine.canSendDisconnect else {
+        guard !self.stateMachine.disconnected, self.stateMachine.canSendDisconnect else {
             context.close(mode: .all, promise: nil)
             return
         }
