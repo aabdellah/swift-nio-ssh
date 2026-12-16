@@ -1102,7 +1102,13 @@ extension NIOSSHHandler: SSHMultiplexerDelegate {
     }
 }
 
-/// The peer sent `SSH_MSG_DISCONNECT`. Fired inbound before the connection closes.
+/// The peer sent `SSH_MSG_DISCONNECT`. Fired inbound before the connection closes, once.
+///
+/// It also fires when the peer closes while this side waits on a pending answer (a host key check, an offer, a
+/// sign, a keyboard-interactive reply, a server's login decision) and the DISCONNECT is still buffered behind it.
+/// It does not when the DISCONNECT follows the peer's NEWKEYS that this side has not taken yet (the first key
+/// exchange or a rekey while the host key check waits), or when an earlier buffered packet does not decrypt or
+/// parse (including one compressed after a USERAUTH_SUCCESS that is never acted on); the end is then a plain close.
 ///
 /// `description` is the peer's text, untrusted: escape it before showing it.
 public struct NIOSSHRemoteDisconnect: Hashable, Sendable {
