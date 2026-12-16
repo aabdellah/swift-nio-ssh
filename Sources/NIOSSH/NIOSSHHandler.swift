@@ -81,6 +81,10 @@ public final class NIOSSHHandler {
     /// before we have emitted our own response. Accessed only on the event loop.
     private var keyExchangeFutureInFlight = false
 
+    /// Set when the connection ends. An asynchronous result that settles after that (a cancelled sign) does
+    /// nothing: the packets buffered behind it are never processed.
+    private var connectionEnded = false
+
     /// Connection-layer messages from child channels (channel data, EOF, window
     /// adjust, …) that arrived while a rekey was in flight. RFC 4253 §7.1 forbids
     /// sending anything but transport/KEX messages between a KEXINIT and the
@@ -207,7 +211,9 @@ extension NIOSSHHandler: ChannelDuplexHandler {
 
     public func channelInactive(context: ChannelHandlerContext) {
         // A user authentication sign still running is cancelled; its late result is dropped. Cancelling
-        // settles its future at once, so it runs after the state machine is no longer being changed.
+        // settles its future at once, so it runs after the state machine is no longer being changed, and
+        // after `connectionEnded` is set, so it does not resume the inbound pump on a dead connection.
+        self.connectionEnded = true
         let pendingSign = self.stateMachine.takePendingUserAuthSign()
         pendingSign?.cancel()
         self.rekeyController?.scheduled?.cancel()
@@ -315,6 +321,7 @@ extension NIOSSHHandler: ChannelDuplexHandler {
             self.keyExchangeFutureInFlight = true
             future.hop(to: context.eventLoop).assumeIsolatedUnsafeUnchecked().whenComplete { result in
                 self.keyExchangeFutureInFlight = false
+                guard !self.connectionEnded else { return }
                 switch result {
                 case .success(.some(let message)):
                     do {

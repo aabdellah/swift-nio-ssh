@@ -165,6 +165,30 @@ struct TestHarness {
     var serverMaxAuthAttempts: Int?
 }
 
+/// Records, in order, the remote disconnect events, errors and the end of the connection it sees.
+final class ConnectionEndRecorder: ChannelInboundHandler {
+    typealias InboundIn = Any
+
+    private(set) var log: [String] = []
+
+    func userInboundEventTriggered(context: ChannelHandlerContext, event: Any) {
+        if event is NIOSSHRemoteDisconnect {
+            self.log.append("disconnect")
+        }
+        context.fireUserInboundEventTriggered(event)
+    }
+
+    func errorCaught(context: ChannelHandlerContext, error: Error) {
+        self.log.append("error")
+        context.fireErrorCaught(error)
+    }
+
+    func channelInactive(context: ChannelHandlerContext) {
+        self.log.append("inactive")
+        context.fireChannelInactive()
+    }
+}
+
 final class UserEventExpecter: ChannelInboundHandler {
     typealias InboundIn = Any
 
@@ -1456,28 +1480,36 @@ class EndToEndTests: XCTestCase {
         }
     }
 
-    /// Closing the connection while an external signer is still working cancels its task, and its late
-    /// signature is never sent.
-    func testClosingWhileASignIsPendingCancelsTheSigner() throws {
+    /// Closing the connection while an external signer is still working cancels its task. A packet that
+    /// arrived during the sign stays unprocessed: nothing reaches the pipeline before the connection's end.
+    /// (That the late signature is dropped is proven at the state machine, where it can be observed.)
+    func testClosingWhileASignIsPendingCancelsTheSignerAndProcessesNothingBuffered() throws {
         let key = NIOSSHPrivateKey(ed25519Key: .init())
         let finished = self.expectation(description: "signer finished")
         let signer = ScriptedSigner(.ignoreCancellationThenSign(key), sessionID: ByteBuffer()) { finished.fulfill() }
         var harness = TestHarness()
         harness.clientAuthDelegate = SignerThenPasswordDelegate(publicKey: key.publicKey, signer: signer)
         harness.serverAuthDelegate = ExpectPublicKeyAuth(key.publicKey)
+        let recorder = ConnectionEndRecorder()
 
         XCTAssertNoThrow(try self.channel.configureWithHarness(harness))
+        XCTAssertNoThrow(try self.channel.client.pipeline.syncOperations.addHandler(recorder))
         XCTAssertNoThrow(try self.channel.activate())
         XCTAssertNoThrow(try self.channel.interactInMemory())
+
+        // The server's DISCONNECT reaches the client while the sign is pending, so the client buffers it.
+        XCTAssertNoThrow(try self.channel.serverSSHHandler!._disconnect())
+        XCTAssertNoThrow(try self.channel.interactInMemory())
+        XCTAssertEqual(recorder.log, [])
 
         XCTAssertNoThrow(try self.channel.client.close().wait())
         signer.release()
         self.wait(for: [finished], timeout: 30)
         self.channel.run()
 
+        XCTAssertEqual(recorder.log, ["inactive"])
         XCTAssertEqual(signer.snapshot.calls, 1)
         XCTAssertTrue(signer.snapshot.sawCancellation)
-        XCTAssertNil(try self.channel.client.readOutbound(as: IOData.self))
     }
 
     /// A DISCONNECT from the server reaches the client's pipeline with its reason code and text before

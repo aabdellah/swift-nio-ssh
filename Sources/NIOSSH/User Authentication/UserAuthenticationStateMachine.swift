@@ -331,9 +331,8 @@ extension UserAuthenticationStateMachine {
         case (.client(let delegate), .awaitingResponses(let attempts, _)):
             // OpenSSH ends the connection on a PK_OK for a key it did not offer
             // (sshconnect2.c input_userauth_pk_ok), and so do we.
-            guard var query = self.clientQuery, query.pendingSign == nil,
-                query.key.wireBlob == message.key.wireBlob
-            else {
+            // A query has at most one PK_OK: the first moves the state on, and the next request clears the query.
+            guard var query = self.clientQuery, query.key.wireBlob == message.key.wireBlob else {
                 throw NIOSSHError.protocolViolation(
                     protocolName: Self.protocolName,
                     violation: "PK_OK for a key that was not offered"

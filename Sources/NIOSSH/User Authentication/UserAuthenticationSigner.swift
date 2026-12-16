@@ -55,6 +55,9 @@ final class PendingUserAuthSign: Sendable {
     /// Whether the connection closed after this sign started, even when the sign settled first.
     var isClosed: Bool { self.state.withLockedValue { $0.closed } }
 
+    /// Whether the sign has its outcome: the signer's result, or cancelled.
+    var isSettled: Bool { self.state.withLockedValue { $0.settled } }
+
     init(on loop: EventLoop, operation: @escaping @Sendable () async throws -> NIOSSHSignature) {
         let promise = loop.makePromise(of: Outcome.self)
         let state = NIOLockedValueBox(State())
