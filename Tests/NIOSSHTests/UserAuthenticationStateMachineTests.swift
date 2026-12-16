@@ -13,8 +13,10 @@
 //===----------------------------------------------------------------------===//
 
 import Crypto
+import NIOConcurrencyHelpers
 import NIOCore
 import NIOEmbedded
+import NIOPosix
 import XCTest
 
 @testable import NIOSSH
@@ -1129,7 +1131,10 @@ final class UserAuthenticationStateMachineTests: XCTestCase {
             service: "ssh-connection",
             method: .publicKey(.known(key: self.hostKey.publicKey, signature: nil))
         )
-        let response = SSHMessage.UserAuthPKOKMessage(key: self.hostKey.publicKey)
+        let response = SSHMessage.UserAuthPKOKMessage(
+            algorithm: String(decoding: self.hostKey.publicKey.keyPrefix, as: UTF8.self),
+            key: self.hostKey.publicKey
+        )
         try self.expectAuthRequestToReturnPKOKSynchronously(
             request: query,
             expecting: response,
@@ -1468,10 +1473,10 @@ final class UserAuthenticationStateMachineTests: XCTestCase {
         )
         try self.expectAuthRequestToReturnPKOKSynchronously(
             request: probe,
-            expecting: .init(key: probeKey),
+            expecting: .init(algorithm: String(decoding: probeKey.keyPrefix, as: UTF8.self), key: probeKey),
             stateMachine: &stateMachine
         )
-        stateMachine.sendUserAuthPKOK(.init(key: probeKey))
+        stateMachine.sendUserAuthPKOK(.init(algorithm: String(decoding: probeKey.keyPrefix, as: UTF8.self), key: probeKey))
 
         // Budget is now exhausted: the next request — even another probe — disconnects.
         let disconnect = SSHMessage.DisconnectMessage(
@@ -1529,5 +1534,304 @@ final class UserAuthenticationStateMachineTests: XCTestCase {
             expectingDisconnect: disconnect,
             stateMachine: &stateMachine
         )
+    }
+}
+
+// MARK: Query, then an external signer
+
+/// A signer the test scripts. It records each call, and signs as its key would when the script says so.
+final class ScriptedSigner: NIOSSHUserAuthenticationSigner {
+    enum Script: Sendable {
+        /// Signs the payload it is given with this key.
+        case sign(NIOSSHPrivateKey)
+        /// Throws instead of signing.
+        case throwError
+        /// Waits until its task is cancelled, then throws.
+        case waitForCancellation
+        /// Waits for `release()`, ignoring cancellation, then signs with this key.
+        case ignoreCancellationThenSign(NIOSSHPrivateKey)
+    }
+
+    struct Log: Sendable {
+        var calls = 0
+        var algorithms: [String] = []
+        var payloadMatched: [Bool] = []
+        var sawCancellation = false
+        var finished = false
+        var released = false
+        var gate: CheckedContinuation<Void, Never>?
+    }
+
+    struct SignFailed: Error {}
+
+    let script: Script
+    let sessionID: ByteBuffer
+    let log = NIOLockedValueBox(Log())
+    private let onFinish: @Sendable () -> Void
+
+    init(_ script: Script, sessionID: ByteBuffer, onFinish: @escaping @Sendable () -> Void = {}) {
+        self.script = script
+        self.sessionID = sessionID
+        self.onFinish = onFinish
+    }
+
+    var snapshot: Log { self.log.withLockedValue { $0 } }
+
+    func release() {
+        let gate = self.log.withLockedValue { log -> CheckedContinuation<Void, Never>? in
+            log.released = true
+            defer { log.gate = nil }
+            return log.gate
+        }
+        gate?.resume()
+    }
+
+    func sign(payload: ByteBuffer, algorithm: String, publicKey: NIOSSHPublicKey) async throws -> NIOSSHSignature {
+        let expected = UserAuthSignablePayload(
+            sessionIdentifier: self.sessionID,
+            userName: "foo",
+            serviceName: "ssh-connection",
+            publicKey: publicKey
+        )
+        self.log.withLockedValue {
+            $0.calls += 1
+            $0.algorithms.append(algorithm)
+            $0.payloadMatched.append(expected.bytes == payload)
+        }
+        defer {
+            self.log.withLockedValue {
+                $0.sawCancellation = Task.isCancelled
+                $0.finished = true
+            }
+            self.onFinish()
+        }
+
+        switch self.script {
+        case .sign(let key):
+            return try key.sign(expected)
+        case .throwError:
+            throw SignFailed()
+        case .waitForCancellation:
+            try await Task.sleep(nanoseconds: 3_600_000_000_000)
+            throw SignFailed()
+        case .ignoreCancellationThenSign(let key):
+            await withCheckedContinuation { (gate: CheckedContinuation<Void, Never>) in
+                let resumeNow = self.log.withLockedValue { log -> Bool in
+                    if log.released { return true }
+                    log.gate = gate
+                    return false
+                }
+                if resumeNow { gate.resume() }
+            }
+            return try key.sign(expected)
+        }
+    }
+}
+
+/// Offers one signer-backed key, then a password on every later turn.
+final class SignerThenPasswordDelegate: NIOSSHClientUserAuthenticationDelegate {
+    let publicKey: NIOSSHPublicKey
+    let signer: ScriptedSigner
+    private(set) var offers = 0
+
+    init(publicKey: NIOSSHPublicKey, signer: ScriptedSigner) {
+        self.publicKey = publicKey
+        self.signer = signer
+    }
+
+    func nextAuthenticationType(
+        availableMethods: NIOSSHAvailableUserAuthenticationMethods,
+        nextChallengePromise: EventLoopPromise<NIOSSHUserAuthenticationOffer?>
+    ) {
+        self.offers += 1
+        let offer: NIOSSHUserAuthenticationOffer.Offer =
+            self.offers == 1
+            ? .privateKey(.init(publicKey: self.publicKey, signer: self.signer))
+            : .password(.init(password: "bar"))
+        nextChallengePromise.succeed(.init(username: "foo", serviceName: "", offer: offer))
+    }
+}
+
+extension UserAuthenticationStateMachineTests {
+    private static let passwordRequest = SSHMessage.UserAuthRequestMessage(
+        username: "foo",
+        service: "ssh-connection",
+        method: .password("bar")
+    )
+
+    /// Runs a client to its first request, the query for `delegate`'s key, on `loop`, a real event loop:
+    /// the signer runs in a task and settles its promise from another thread.
+    private func sendSignerQuery(
+        _ delegate: SignerThenPasswordDelegate,
+        loop: EventLoop,
+        serverSignatureAlgorithms: [Substring]? = nil
+    ) throws -> (UserAuthenticationStateMachine, SSHMessage.UserAuthRequestMessage) {
+        var stateMachine = UserAuthenticationStateMachine(
+            role: .client(.init(userAuthDelegate: delegate, serverAuthDelegate: AcceptAllHostKeysDelegate())),
+            loop: loop,
+            sessionID: self.sessionID
+        )
+        if let serverSignatureAlgorithms {
+            stateMachine.setServerSignatureAlgorithms(serverSignatureAlgorithms)
+        }
+        XCTAssertNoThrow(try self.beginAuthentication(stateMachine: &stateMachine))
+        stateMachine.sendServiceRequest(.init(service: "ssh-userauth"))
+        let query = try XCTUnwrap(try XCTUnwrap(stateMachine.receiveServiceAccept(.init(service: "ssh-userauth"))).wait())
+        stateMachine.sendUserAuthRequest(query)
+        return (stateMachine, query)
+    }
+
+    private func pkOK(for key: NIOSSHPublicKey) -> SSHMessage.UserAuthPKOKMessage {
+        .init(algorithm: String(decoding: key.keyPrefix, as: UTF8.self), key: key)
+    }
+
+    func testSignerOfferQueriesBeforeSigning() throws {
+        let group = MultiThreadedEventLoopGroup(numberOfThreads: 1)
+        defer { XCTAssertNoThrow(try group.syncShutdownGracefully()) }
+        let key = NIOSSHPrivateKey(ed25519Key: .init())
+        let signer = ScriptedSigner(.sign(key), sessionID: self.sessionID)
+        let delegate = SignerThenPasswordDelegate(publicKey: key.publicKey, signer: signer)
+
+        let (_, query) = try self.sendSignerQuery(delegate, loop: group.next())
+
+        XCTAssertEqual(query.method, .publicKey(.known(key: key.publicKey, signature: nil)))
+        XCTAssertEqual(signer.snapshot.calls, 0)
+    }
+
+    func testRefusedQueryGetsZeroSignCalls() throws {
+        let group = MultiThreadedEventLoopGroup(numberOfThreads: 1)
+        defer { XCTAssertNoThrow(try group.syncShutdownGracefully()) }
+        let key = NIOSSHPrivateKey(ed25519Key: .init())
+        let signer = ScriptedSigner(.sign(key), sessionID: self.sessionID)
+        let delegate = SignerThenPasswordDelegate(publicKey: key.publicKey, signer: signer)
+        var (stateMachine, _) = try self.sendSignerQuery(delegate, loop: group.next())
+
+        let failure = SSHMessage.UserAuthFailureMessage(authentications: ["publickey", "password"], partialSuccess: false)
+        let next = try XCTUnwrap(stateMachine.receiveUserAuthFailure(failure)).wait()
+
+        XCTAssertEqual(next, Self.passwordRequest)
+        XCTAssertEqual(signer.snapshot.calls, 0)
+    }
+
+    func testPKOKForAnotherKeyEndsTheConnectionWithZeroSignCalls() throws {
+        let group = MultiThreadedEventLoopGroup(numberOfThreads: 1)
+        defer { XCTAssertNoThrow(try group.syncShutdownGracefully()) }
+        let key = NIOSSHPrivateKey(ed25519Key: .init())
+        let signer = ScriptedSigner(.sign(key), sessionID: self.sessionID)
+        let delegate = SignerThenPasswordDelegate(publicKey: key.publicKey, signer: signer)
+        var (stateMachine, _) = try self.sendSignerQuery(delegate, loop: group.next())
+
+        let otherKey = NIOSSHPrivateKey(ed25519Key: .init()).publicKey
+        XCTAssertThrowsError(try stateMachine.receiveUserAuthPKOK(self.pkOK(for: otherKey))) { error in
+            XCTAssertEqual((error as? NIOSSHError)?.type, .protocolViolation)
+        }
+        XCTAssertEqual(signer.snapshot.calls, 0)
+    }
+
+    func testPKOKEchoingRSASHA512ForAnRSAKeyIsSigned() throws {
+        let group = MultiThreadedEventLoopGroup(numberOfThreads: 1)
+        defer { XCTAssertNoThrow(try group.syncShutdownGracefully()) }
+        let rsa = try NIOSSHRSAPrivateKey(generatingModulusBits: 2048)
+        let signingKey = NIOSSHPrivateKey(rsaSHA512Key: rsa)
+        let offeredKey = NIOSSHPrivateKey(rsaSHA256Key: rsa).publicKey
+        let signer = ScriptedSigner(.sign(signingKey), sessionID: self.sessionID)
+        let delegate = SignerThenPasswordDelegate(publicKey: offeredKey, signer: signer)
+        var (stateMachine, query) = try self.sendSignerQuery(
+            delegate,
+            loop: group.next(),
+            serverSignatureAlgorithms: ["rsa-sha2-512"]
+        )
+        guard case .publicKey(.known(let queriedKey, nil)) = query.method else {
+            return XCTFail("Expected a publickey query, got \(query.method)")
+        }
+        XCTAssertEqual(String(decoding: queriedKey.signatureAlgorithm, as: UTF8.self), "rsa-sha2-512")
+
+        let echo = SSHMessage.UserAuthPKOKMessage(algorithm: "rsa-sha2-512", key: offeredKey)
+        let signed = try XCTUnwrap(try XCTUnwrap(stateMachine.receiveUserAuthPKOK(echo)).wait())
+
+        guard case .publicKey(.known(let key, .some(let signature))) = signed.method else {
+            return XCTFail("Expected a signed publickey request, got \(signed.method)")
+        }
+        let payload = UserAuthSignablePayload(
+            sessionIdentifier: self.sessionID,
+            userName: "foo",
+            serviceName: "ssh-connection",
+            publicKey: key
+        )
+        XCTAssertTrue(key.isValidSignature(signature, for: payload))
+        XCTAssertEqual(signer.snapshot.algorithms, ["rsa-sha2-512"])
+        XCTAssertEqual(signer.snapshot.payloadMatched, [true])
+        stateMachine.sendUserAuthRequest(signed)
+        XCTAssertNoThrow(try stateMachine.receiveUserAuthSuccess())
+    }
+
+    func testFailedSignSendsNothingAndAsksForTheNextOffer() throws {
+        let group = MultiThreadedEventLoopGroup(numberOfThreads: 1)
+        defer { XCTAssertNoThrow(try group.syncShutdownGracefully()) }
+        let ed25519 = NIOSSHPrivateKey(ed25519Key: .init())
+        let rsa = try NIOSSHRSAPrivateKey(generatingModulusBits: 2048)
+        let cases: [(name: String, offered: NIOSSHPublicKey, script: ScriptedSigner.Script)] = [
+            ("signer throws", ed25519.publicKey, .throwError),
+            ("signature does not verify", ed25519.publicKey, .sign(NIOSSHPrivateKey(ed25519Key: .init()))),
+            ("wrong algorithm", NIOSSHPrivateKey(rsaSHA512Key: rsa).publicKey, .sign(NIOSSHPrivateKey(rsaSHA256Key: rsa))),
+        ]
+
+        for testCase in cases {
+            let signer = ScriptedSigner(testCase.script, sessionID: self.sessionID)
+            let delegate = SignerThenPasswordDelegate(publicKey: testCase.offered, signer: signer)
+            var (stateMachine, _) = try self.sendSignerQuery(
+                delegate,
+                loop: group.next(),
+                serverSignatureAlgorithms: ["rsa-sha2-512"]
+            )
+
+            let next = try XCTUnwrap(stateMachine.receiveUserAuthPKOK(self.pkOK(for: testCase.offered))).wait()
+
+            XCTAssertEqual(next, Self.passwordRequest, testCase.name)
+            XCTAssertEqual(signer.snapshot.calls, 1, testCase.name)
+            XCTAssertEqual(delegate.offers, 2, testCase.name)
+            stateMachine.sendUserAuthRequest(Self.passwordRequest)
+        }
+    }
+
+    func testCancellingThePendingSignDropsItsLateResult() throws {
+        let group = MultiThreadedEventLoopGroup(numberOfThreads: 1)
+        defer { XCTAssertNoThrow(try group.syncShutdownGracefully()) }
+        let key = NIOSSHPrivateKey(ed25519Key: .init())
+        let finished = self.expectation(description: "signer finished")
+        let signer = ScriptedSigner(.ignoreCancellationThenSign(key), sessionID: self.sessionID) { finished.fulfill() }
+        let delegate = SignerThenPasswordDelegate(publicKey: key.publicKey, signer: signer)
+        var (stateMachine, _) = try self.sendSignerQuery(delegate, loop: group.next())
+
+        let pending = try XCTUnwrap(stateMachine.receiveUserAuthPKOK(self.pkOK(for: key.publicKey)))
+        stateMachine.cancelPendingSign()
+
+        XCTAssertNil(try pending.wait())
+        signer.release()
+        self.wait(for: [finished], timeout: 30)
+        XCTAssertTrue(signer.snapshot.sawCancellation)
+        XCTAssertEqual(delegate.offers, 1)
+    }
+
+    func testCancellingTheSignerTaskEndsTheOffer() throws {
+        let group = MultiThreadedEventLoopGroup(numberOfThreads: 1)
+        defer { XCTAssertNoThrow(try group.syncShutdownGracefully()) }
+        let key = NIOSSHPrivateKey(ed25519Key: .init())
+        let finished = self.expectation(description: "signer finished")
+        let signer = ScriptedSigner(.waitForCancellation, sessionID: self.sessionID) { finished.fulfill() }
+        let delegate = SignerThenPasswordDelegate(publicKey: key.publicKey, signer: signer)
+        var (stateMachine, _) = try self.sendSignerQuery(delegate, loop: group.next())
+
+        let pending = try XCTUnwrap(stateMachine.receiveUserAuthPKOK(self.pkOK(for: key.publicKey)))
+        stateMachine.cancelPendingSign()
+
+        XCTAssertNil(try pending.wait())
+        self.wait(for: [finished], timeout: 30)
+        XCTAssertTrue(signer.snapshot.sawCancellation)
+        XCTAssertEqual(delegate.offers, 1)
+        // The offer is over: a PK_OK for it now is unsolicited.
+        XCTAssertThrowsError(try stateMachine.receiveUserAuthPKOK(self.pkOK(for: key.publicKey))) { error in
+            XCTAssertEqual((error as? NIOSSHError)?.type, .protocolViolation)
+        }
     }
 }

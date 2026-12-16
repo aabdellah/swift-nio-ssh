@@ -366,7 +366,7 @@ final class SSHMessagesTests: XCTestCase {
     func testUserAuthPKOKP256() throws {
         var buffer = ByteBufferAllocator().buffer(capacity: 1024)
         let key = NIOSSHPrivateKey(p256Key: .init())
-        let message = SSHMessage.userAuthPKOK(.init(key: key.publicKey))
+        let message = SSHMessage.userAuthPKOK(.init(algorithm: String(decoding: key.publicKey.keyPrefix, as: UTF8.self), key: key.publicKey))
 
         buffer.writeSSHMessage(message)
         XCTAssertEqual(try buffer.readSSHMessage(), message)
@@ -377,7 +377,7 @@ final class SSHMessagesTests: XCTestCase {
     func testUserAuthPKOKP384() throws {
         var buffer = ByteBufferAllocator().buffer(capacity: 1024)
         let key = NIOSSHPrivateKey(p384Key: .init())
-        let message = SSHMessage.userAuthPKOK(.init(key: key.publicKey))
+        let message = SSHMessage.userAuthPKOK(.init(algorithm: String(decoding: key.publicKey.keyPrefix, as: UTF8.self), key: key.publicKey))
 
         buffer.writeSSHMessage(message)
         XCTAssertEqual(try buffer.readSSHMessage(), message)
@@ -388,12 +388,48 @@ final class SSHMessagesTests: XCTestCase {
     func testUserAuthPKOKP521() throws {
         var buffer = ByteBufferAllocator().buffer(capacity: 1024)
         let key = NIOSSHPrivateKey(p521Key: .init())
-        let message = SSHMessage.userAuthPKOK(.init(key: key.publicKey))
+        let message = SSHMessage.userAuthPKOK(.init(algorithm: String(decoding: key.publicKey.keyPrefix, as: UTF8.self), key: key.publicKey))
 
         buffer.writeSSHMessage(message)
         XCTAssertEqual(try buffer.readSSHMessage(), message)
 
         try self.assertCorrectlyManagesPartialRead(message)
+    }
+
+    func testUserAuthPKOKEchoingAnRSASignatureAlgorithmRoundTrips() throws {
+        // A server may echo the signature algorithm the client queried with, not the key type.
+        let key = NIOSSHPrivateKey(rsaSHA256Key: try NIOSSHRSAPrivateKey(generatingModulusBits: 2048)).publicKey
+        for algorithm in ["rsa-sha2-512", "rsa-sha2-256", "ssh-rsa"] {
+            var buffer = ByteBufferAllocator().buffer(capacity: 1024)
+            let message = SSHMessage.userAuthPKOK(.init(algorithm: algorithm, key: key))
+
+            buffer.writeSSHMessage(message)
+            XCTAssertEqual(try buffer.readSSHMessage(), message, algorithm)
+            try self.assertCorrectlyManagesPartialRead(message)
+        }
+    }
+
+    func testUserAuthPKOKForACertificateRoundTrips() throws {
+        // The ed25519 user certificate fixture from CertifiedKeyTests.
+        let key = try NIOSSHPublicKey(
+            openSSHPublicKey:
+                "ssh-ed25519-cert-v01@openssh.com AAAAIHNzaC1lZDI1NTE5LWNlcnQtdjAxQG9wZW5zc2guY29tAAAAIDxk/nOhhVDtrweRRR1trNm3T3RdPinf7bYLTPnfWAPuAAAAIJfkNV4OS33ImTXvorZr72q4v5XhVEQKfvqsxOEJ/XaRAAAAAAAAAAAAAAABAAAAEFVzZXIgZWQyNTUxOSBrZXkAAAAAAAAAAF7X1scAAAAAvJH7AwAAACEAAAANZm9yY2UtY29tbWFuZAAAAAwAAAAIdW5hbWUgLWEAAACCAAAAFXBlcm1pdC1YMTEtZm9yd2FyZGluZwAAAAAAAAAXcGVybWl0LWFnZW50LWZvcndhcmRpbmcAAAAAAAAAFnBlcm1pdC1wb3J0LWZvcndhcmRpbmcAAAAAAAAACnBlcm1pdC1wdHkAAAAAAAAADnBlcm1pdC11c2VyLXJjAAAAAAAAAAAAAACIAAAAE2VjZHNhLXNoYTItbmlzdHAzODQAAAAIbmlzdHAzODQAAABhBHYlMSXacXt13oBLpMXEP0OSMw5okd5c7G3hoim1MR/THUOyOS2AVQKEqLZs+td3Y6yYCrq5TGWDNGY2dfKFX99nLqJCq2kxR//CP3UherkZnn6u4eW4biLL7xODqNOzkQAAAIMAAAATZWNkc2Etc2hhMi1uaXN0cDM4NAAAAGgAAAAwBWeqRhZqFoGRXg7WtKSbQ9rOn2WNUiaDV1XjX2aCyi/W7431Hxpxg5iGLzP5B7ZuAAAAMByxIrsZhBM9RDxS2qGV9QByw5ebAaRFLtmvJSyxgn1nwWtkPnKetYTsP1Olh4+3tQ=="
+        )
+        var buffer = ByteBufferAllocator().buffer(capacity: 1024)
+        let message = SSHMessage.userAuthPKOK(.init(algorithm: String(decoding: key.keyPrefix, as: UTF8.self), key: key))
+
+        buffer.writeSSHMessage(message)
+        XCTAssertEqual(try buffer.readSSHMessage(), message)
+    }
+
+    func testUserAuthPKOKWithAnRSAAlgorithmForAnotherKeyTypeIsRefused() throws {
+        var buffer = ByteBufferAllocator().buffer(capacity: 1024)
+        let key = NIOSSHPrivateKey(p256Key: .init()).publicKey
+        buffer.writeSSHMessage(.userAuthPKOK(.init(algorithm: "rsa-sha2-512", key: key)))
+
+        XCTAssertThrowsError(try buffer.readSSHMessage()) { error in
+            XCTAssertEqual((error as? NIOSSHError)?.type, .invalidSSHMessage)
+        }
     }
 
     func testUserAuthPKOKWithMismatchedKeyAndAlgorithm() throws {

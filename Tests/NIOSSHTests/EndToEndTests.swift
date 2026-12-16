@@ -96,6 +96,7 @@ class BackToBackEmbeddedChannel {
             banner: harness.serverAuthBanner
         )
         serverConfig.hostCertificates = harness.serverHostCertificates
+        serverConfig.maxAuthAttempts = harness.serverMaxAuthAttempts
         let clientHandler = NIOSSHHandler(
             role: .client(clientConfig),
             allocator: self.client.allocator,
@@ -160,6 +161,8 @@ struct TestHarness {
     var serverAuthBanner: SSHServerConfiguration.UserAuthBanner?
 
     var clientRekeyLimit: SSHClientConfiguration.RekeyLimit?
+
+    var serverMaxAuthAttempts: Int?
 }
 
 final class UserEventExpecter: ChannelInboundHandler {
@@ -1451,5 +1454,50 @@ class EndToEndTests: XCTestCase {
         XCTAssertThrowsError(try promise.futureResult.wait()) { error in
             XCTAssertEqual(error as? TestError, TestError.bang)
         }
+    }
+
+    /// Closing the connection while an external signer is still working cancels its task, and its late
+    /// signature is never sent.
+    func testClosingWhileASignIsPendingCancelsTheSigner() throws {
+        let key = NIOSSHPrivateKey(ed25519Key: .init())
+        let finished = self.expectation(description: "signer finished")
+        let signer = ScriptedSigner(.ignoreCancellationThenSign(key), sessionID: ByteBuffer()) { finished.fulfill() }
+        var harness = TestHarness()
+        harness.clientAuthDelegate = SignerThenPasswordDelegate(publicKey: key.publicKey, signer: signer)
+        harness.serverAuthDelegate = ExpectPublicKeyAuth(key.publicKey)
+
+        XCTAssertNoThrow(try self.channel.configureWithHarness(harness))
+        XCTAssertNoThrow(try self.channel.activate())
+        XCTAssertNoThrow(try self.channel.interactInMemory())
+        XCTAssertEqual(signer.snapshot.calls, 1)
+
+        XCTAssertNoThrow(try self.channel.client.close().wait())
+        signer.release()
+        self.wait(for: [finished], timeout: 30)
+        self.channel.run()
+
+        XCTAssertTrue(signer.snapshot.sawCancellation)
+        XCTAssertNil(try self.channel.client.readOutbound(as: IOData.self))
+    }
+
+    /// A DISCONNECT from the server reaches the client's pipeline with its reason code and text before
+    /// the connection closes.
+    func testRemoteDisconnectEventCarriesReasonAndText() throws {
+        var harness = TestHarness()
+        harness.serverAuthDelegate = DenyAllServerAuthDelegate()
+        harness.serverMaxAuthAttempts = 1
+        let recorder = UserEventExpecter()
+
+        XCTAssertNoThrow(try self.channel.configureWithHarness(harness))
+        XCTAssertNoThrow(try self.channel.client.pipeline.syncOperations.addHandler(recorder))
+        XCTAssertNoThrow(try self.channel.activate())
+        _ = try? self.channel.interactInMemory()
+
+        let disconnects = recorder.userEvents.compactMap { $0 as? NIOSSHRemoteDisconnect }
+        XCTAssertEqual(
+            disconnects,
+            [NIOSSHRemoteDisconnect(reason: 11, description: "Too many authentication failures")]
+        )
+        XCTAssertFalse(self.channel.client.isActive)
     }
 }

@@ -169,7 +169,7 @@ final class KeyboardInteractiveTests: XCTestCase {
         // SSH_MSG_USERAUTH_PK_OK is also message number 60. With the password/publickey path
         // in flight (flag == false) byte 60 MUST decode as PK_OK, not INFO_REQUEST.
         let key = NIOSSHPrivateKey(ed25519Key: .init()).publicKey
-        let pkOK = SSHMessage.userAuthPKOK(.init(key: key))
+        let pkOK = SSHMessage.userAuthPKOK(.init(algorithm: String(decoding: key.keyPrefix, as: UTF8.self), key: key))
         var buffer = ByteBufferAllocator().buffer(capacity: 128)
         buffer.writeSSHMessage(pkOK)
 
@@ -235,7 +235,7 @@ final class KeyboardInteractiveTests: XCTestCase {
         // Password/publickey in flight: byte 60 -> PK_OK.
         parser.clientExpectingKeyboardInteractiveInfoRequest = false
         let key = NIOSSHPrivateKey(ed25519Key: .init()).publicKey
-        var pkOKFrame = framedBytes(for: .userAuthPKOK(.init(key: key)))
+        var pkOKFrame = framedBytes(for: .userAuthPKOK(.init(algorithm: String(decoding: key.keyPrefix, as: UTF8.self), key: key)))
         parser.append(bytes: &pkOKFrame)
         guard case .some(.userAuthPKOK) = try parser.nextPacket() else {
             XCTFail("Parser must decode byte 60 as PK_OK when not expecting INFO_REQUEST")
