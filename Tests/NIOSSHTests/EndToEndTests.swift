@@ -285,6 +285,66 @@ final class CloseInsideRequestServerAuth: NIOSSHServerUserAuthenticationDelegate
     }
 }
 
+/// Closes its own channel while it is asked for an offer, then offers a password anyway.
+final class CloseInsideOfferClientAuth: NIOSSHClientUserAuthenticationDelegate {
+    var channel: Channel?
+    private(set) var asked = 0
+
+    func nextAuthenticationType(
+        availableMethods: NIOSSHAvailableUserAuthenticationMethods,
+        nextChallengePromise: EventLoopPromise<NIOSSHUserAuthenticationOffer?>
+    ) {
+        self.asked += 1
+        self.channel?.close(promise: nil)
+        nextChallengePromise.succeed(
+            NIOSSHUserAuthenticationOffer(username: "foo", serviceName: "", offer: .password(.init(password: "bar")))
+        )
+    }
+}
+
+/// Closes its own channel while it validates the host key, then trusts the key anyway.
+final class CloseInsideHostKeyValidation: NIOSSHClientServerAuthenticationDelegate {
+    var channel: Channel?
+    private(set) var validations = 0
+
+    func validateHostKey(hostKey: NIOSSHPublicKey, validationCompletePromise: EventLoopPromise<Void>) {
+        self.validations += 1
+        self.channel?.close(promise: nil)
+        validationCompletePromise.succeed(())
+    }
+}
+
+/// Closes its own channel when a TCP forwarding request arrives, then refuses the request.
+final class CloseOnTCPForwardingRequest: GlobalRequestDelegate {
+    var channel: Channel?
+    private(set) var requests = 0
+
+    func tcpForwardingRequest(
+        _ request: GlobalRequest.TCPForwardingRequest,
+        handler: NIOSSHHandler,
+        promise: EventLoopPromise<GlobalRequest.TCPForwardingResponse>
+    ) {
+        self.requests += 1
+        self.channel?.close(promise: nil)
+        promise.succeed(.init(boundPort: nil))
+    }
+}
+
+/// Opens a channel on the connection from `channelInactive`, as a handler that tries again would.
+final class CreateChannelOnInactive: ChannelInboundHandler {
+    typealias InboundIn = Any
+
+    var handler: NIOSSHHandler?
+    private(set) var created: EventLoopFuture<Channel>?
+
+    func channelInactive(context: ChannelHandlerContext) {
+        let promise = context.eventLoop.makePromise(of: Channel.self)
+        self.created = promise.futureResult
+        self.handler?.createChannel(promise, nil)
+        context.fireChannelInactive()
+    }
+}
+
 class EndToEndTests: XCTestCase {
     var channel: BackToBackEmbeddedChannel!
 
@@ -1498,9 +1558,6 @@ class EndToEndTests: XCTestCase {
         }
     }
 
-    /// Closing the connection while an external signer is still working cancels its task. A packet that
-    /// arrived during the sign stays unprocessed: nothing reaches the pipeline before the connection's end.
-    /// (That the late signature is dropped is proven at the state machine, where it can be observed.)
     /// A server's auth delegate may close the connection inside `requestReceived`. The close runs while the
     /// handler is still processing that request, and the connection ends without touching the state machine
     /// a second time (an overlapping access traps).
@@ -1518,6 +1575,100 @@ class EndToEndTests: XCTestCase {
         XCTAssertFalse(self.channel.server.isActive)
     }
 
+    /// When a delegate closes the connection inside an inbound message's processing, the whole teardown
+    /// waits until that processing returns: a handler that reaches the connection again from
+    /// `channelInactive` (here by opening a channel) does so after it, and its attempt fails.
+    func testAHandlerReachingTheConnectionFromChannelInactiveAfterACloseInsideProcessing() throws {
+        let serverAuth = CloseInsideRequestServerAuth()
+        var harness = TestHarness()
+        harness.serverAuthDelegate = serverAuth
+        let reopener = CreateChannelOnInactive()
+
+        XCTAssertNoThrow(try self.channel.configureWithHarness(harness))
+        serverAuth.channel = self.channel.server
+        reopener.handler = self.channel.serverSSHHandler
+        XCTAssertNoThrow(try self.channel.server.pipeline.syncOperations.addHandler(reopener))
+        XCTAssertNoThrow(try self.channel.activate())
+        XCTAssertNoThrow(try self.channel.interactInMemory())
+
+        XCTAssertEqual(serverAuth.requests, 1)
+        XCTAssertFalse(self.channel.server.isActive)
+        XCTAssertNotNil(reopener.created)
+        XCTAssertThrowsError(try reopener.created?.wait())
+    }
+
+    /// A close made while a message's result is handled (here by a global request delegate) ends the
+    /// processing too: a request buffered behind it in the same read never reaches the delegate.
+    func testAGlobalRequestDelegateClosingLeavesTheRequestsBehindItUnprocessed() throws {
+        let delegate = CloseOnTCPForwardingRequest()
+        var harness = TestHarness()
+        harness.serverGlobalRequestDelegate = delegate
+
+        XCTAssertNoThrow(try self.channel.configureWithHarness(harness))
+        delegate.channel = self.channel.server
+        XCTAssertNoThrow(try self.channel.activate())
+        XCTAssertNoThrow(try self.channel.interactInMemory())
+
+        // Two requests reach the server in one read.
+        let first = self.channel.client.eventLoop.makePromise(of: GlobalRequest.TCPForwardingResponse?.self)
+        let second = self.channel.client.eventLoop.makePromise(of: GlobalRequest.TCPForwardingResponse?.self)
+        self.channel.clientSSHHandler?.sendTCPForwardingRequest(.listen(host: "localhost", port: 1), promise: first)
+        self.channel.clientSSHHandler?.sendTCPForwardingRequest(.listen(host: "localhost", port: 2), promise: second)
+        self.channel.run()
+        var both = self.channel.client.allocator.buffer(capacity: 0)
+        while case .byteBuffer(var part)? = try self.channel.client.readOutbound(as: IOData.self) {
+            both.writeBuffer(&part)
+        }
+        _ = try? self.channel.server.writeInbound(both)
+
+        XCTAssertEqual(delegate.requests, 1)
+        XCTAssertFalse(self.channel.server.isActive)
+        XCTAssertNoThrow(try self.channel.client.close().wait())
+        XCTAssertThrowsError(try first.futureResult.wait())
+        XCTAssertThrowsError(try second.futureResult.wait())
+    }
+
+    /// The client's auth delegate may close the connection while it is asked for an offer: the connection
+    /// ends without a trap, and the offer it gives after the close never reaches the server.
+    func testAClientAuthDelegateClosingWhileAskedForAnOfferSendsNothing() throws {
+        let clientAuth = CloseInsideOfferClientAuth()
+        let serverAuth = CloseInsideRequestServerAuth()
+        var harness = TestHarness()
+        harness.clientAuthDelegate = clientAuth
+        harness.serverAuthDelegate = serverAuth
+
+        XCTAssertNoThrow(try self.channel.configureWithHarness(harness))
+        clientAuth.channel = self.channel.client
+        XCTAssertNoThrow(try self.channel.activate())
+        XCTAssertNoThrow(try self.channel.interactInMemory())
+
+        XCTAssertEqual(clientAuth.asked, 1)
+        XCTAssertFalse(self.channel.client.isActive)
+        XCTAssertEqual(serverAuth.requests, 0)
+    }
+
+    /// The client's host-key delegate may close the connection during the key exchange: the connection ends
+    /// without a trap, and no authentication starts.
+    func testAHostKeyDelegateClosingDuringTheKeyExchangeEndsTheConnection() throws {
+        let hostKeys = CloseInsideHostKeyValidation()
+        let serverAuth = CloseInsideRequestServerAuth()
+        var harness = TestHarness()
+        harness.clientServerAuthDelegate = hostKeys
+        harness.serverAuthDelegate = serverAuth
+
+        XCTAssertNoThrow(try self.channel.configureWithHarness(harness))
+        hostKeys.channel = self.channel.client
+        XCTAssertNoThrow(try self.channel.activate())
+        XCTAssertNoThrow(try self.channel.interactInMemory())
+
+        XCTAssertEqual(hostKeys.validations, 1)
+        XCTAssertFalse(self.channel.client.isActive)
+        XCTAssertEqual(serverAuth.requests, 0)
+    }
+
+    /// Closing the connection while an external signer is still working cancels its task. A packet that
+    /// arrived during the sign stays unprocessed: nothing reaches the pipeline before the connection's end.
+    /// (That the late signature is dropped is proven at the state machine, where it can be observed.)
     func testClosingWhileASignIsPendingCancelsTheSignerAndProcessesNothingBuffered() throws {
         let key = NIOSSHPrivateKey(ed25519Key: .init())
         let finished = self.expectation(description: "signer finished")
