@@ -187,13 +187,13 @@ final class ConnectionEndRecorder: ChannelInboundHandler {
 
     private(set) var log: [String] = []
 
-    /// Called when the peer's DISCONNECT arrives, after it is recorded.
-    var onRemoteDisconnect: (() -> Void)?
+    /// Called when the peer's DISCONNECT arrives, after it is recorded, with this handler's context.
+    var onRemoteDisconnect: ((ChannelHandlerContext) -> Void)?
 
     func userInboundEventTriggered(context: ChannelHandlerContext, event: Any) {
         if event is NIOSSHRemoteDisconnect {
             self.log.append("disconnect")
-            self.onRemoteDisconnect?()
+            self.onRemoteDisconnect?(context)
         }
         context.fireUserInboundEventTriggered(event)
     }
@@ -2252,17 +2252,101 @@ class EndToEndTests: XCTestCase {
         for promise in hostKeys.held { promise.fail(ChannelError.eof) }
     }
 
+    /// The client's host key check is held, the server's NEWKEYS is held back, and the server's DISCONNECT
+    /// comes before it, so it is still in the clear: the read takes it, and the reason reaches the client
+    /// before the end, with no write.
+    func testPeerClosingAfterItsDisconnectBeforeNewKeysWhileTheHostKeyCheckIsHeldDeliversTheReason() throws {
+        let hostKeys = HoldingHostKeyDelegate()
+        var harness = TestHarness()
+        harness.clientServerAuthDelegate = hostKeys
+        let ends = ConnectionEndRecorder()
+        let events = UserEventExpecter()
+        let outbound = OutboundEventRecorder()
+        let peer = PeerCloseSimulator()
+
+        XCTAssertNoThrow(try self.channel.configureWithHarness(harness))
+        XCTAssertNoThrow(try self.channel.client.pipeline.syncOperations.addHandlers([ends, events]))
+        XCTAssertNoThrow(try self.channel.client.pipeline.syncOperations.addHandler(outbound, position: .first))
+        XCTAssertNoThrow(try self.channel.client.pipeline.syncOperations.addHandler(peer, position: .first))
+        XCTAssertNoThrow(try self.channel.activate())
+        var heldBack = 0
+        XCTAssertNoThrow(try self.interactInMemoryHoldingBackTheServersNewKeys(&heldBack))
+        XCTAssertEqual(heldBack, 1)
+        XCTAssertEqual(hostKeys.held.count, 1)
+
+        var serializer = SSHPacketSerializer()
+        var version = self.channel.server.allocator.buffer(capacity: 32)
+        XCTAssertNoThrow(try serializer.serialize(message: .version("SSH-2.0-OpenSSH_TEST"), to: &version))
+        var disconnect = self.channel.server.allocator.buffer(capacity: 64)
+        XCTAssertNoThrow(
+            try serializer.serialize(
+                message: .disconnect(.init(reason: 11, description: "going away", tag: "")),
+                to: &disconnect
+            )
+        )
+        XCTAssertNoThrow(try self.channel.client.writeInbound(disconnect))
+        XCTAssertEqual(ends.log, [])
+
+        let mark = outbound.log.count
+        peer.peerClosed()
+        XCTAssertEqual(ends.log, ["disconnect", "inactive"])
+        XCTAssertEqual(
+            events.userEvents.compactMap { $0 as? NIOSSHRemoteDisconnect },
+            [NIOSSHRemoteDisconnect(reason: 11, description: "going away")]
+        )
+        XCTAssertEqual(outbound.log[mark...].filter { $0 == "write" }, [])
+        for promise in hostKeys.held { promise.fail(ChannelError.eof) }
+    }
+
+    /// `interactInMemory`, except that every SSH_MSG_NEWKEYS packet the server writes is dropped and counted.
+    /// Only the first key exchange runs, so every server packet is in the clear and the version line is a frame
+    /// of its own.
+    private func interactInMemoryHoldingBackTheServersNewKeys(_ heldBack: inout Int) throws {
+        var workToDo = true
+        while workToDo {
+            workToDo = false
+            self.channel.run()
+            if let frame = try self.channel.client.readOutbound(as: IOData.self) {
+                try self.channel.server.writeInbound(frame)
+                workToDo = true
+            }
+            if let frame = try self.channel.server.readOutbound(as: IOData.self) {
+                try self.channel.client.writeInbound(Self.droppingNewKeys(frame, count: &heldBack))
+                workToDo = true
+            }
+        }
+    }
+
+    private static func droppingNewKeys(_ frame: IOData, count: inout Int) -> IOData {
+        guard case .byteBuffer(var buffer) = frame, buffer.getInteger(at: buffer.readerIndex, as: UInt8.self) == 0
+        else { return frame }
+        var kept = ByteBuffer()
+        while let length = buffer.getInteger(at: buffer.readerIndex, as: UInt32.self),
+            var packet = buffer.readSlice(length: 4 + Int(length))
+        {
+            if packet.getInteger(at: packet.readerIndex + 5, as: UInt8.self) == SSHMessage.NewKeysMessage.id {
+                count += 1
+            } else {
+                kept.writeBuffer(&packet)
+            }
+        }
+        kept.writeBuffer(&buffer)
+        return .byteBuffer(kept)
+    }
+
     /// Connects with `clientAuth` until it holds an answer (`held` checks which), then the server sends its
     /// DISCONNECT and closes: the reason reaches the client before the end, and the client writes nothing.
     private func assertBufferedDisconnectReachesTheClient(
         clientAuth: HoldingClientAuthDelegate,
         serverAuth: NIOSSHServerUserAuthenticationDelegate? = nil,
+        onRemoteDisconnect: ((ChannelHandlerContext) -> Void)? = nil,
         held: () -> Void
     ) throws {
         var harness = TestHarness()
         harness.clientAuthDelegate = clientAuth
         if let serverAuth { harness.serverAuthDelegate = serverAuth }
         let ends = ConnectionEndRecorder()
+        ends.onRemoteDisconnect = onRemoteDisconnect
         let events = UserEventExpecter()
         let outbound = OutboundEventRecorder()
         let peer = PeerCloseSimulator()
@@ -2287,6 +2371,31 @@ class EndToEndTests: XCTestCase {
             [NIOSSHRemoteDisconnect(reason: 11, description: "going away")]
         )
         XCTAssertEqual(outbound.log[mark...].filter { $0 == "write" }, [])
+        XCTAssertFalse(self.channel.client.isActive)
+    }
+
+    /// A handler after the NIOSSHHandler closes the channel when it hears the buffered DISCONNECT, which fires
+    /// from inside channelInactive: one event, one end, no write.
+    func testClosingWhenTheBufferedDisconnectArrivesEndsOnce() throws {
+        let clientAuth = HoldingClientAuthDelegate()
+        try self.assertBufferedDisconnectReachesTheClient(
+            clientAuth: clientAuth,
+            onRemoteDisconnect: { context in context.close(promise: nil) },
+            held: { XCTAssertEqual(clientAuth.heldOffers.count, 1) }
+        )
+        for promise in clientAuth.heldOffers { promise.succeed(nil) }
+    }
+
+    /// A handler after the NIOSSHHandler calls disconnect() when it hears the buffered DISCONNECT, which fires
+    /// from inside channelInactive: one event, one end, no write.
+    func testDisconnectingWhenTheBufferedDisconnectArrivesEndsOnce() throws {
+        let clientAuth = HoldingClientAuthDelegate()
+        try self.assertBufferedDisconnectReachesTheClient(
+            clientAuth: clientAuth,
+            onRemoteDisconnect: { _ in self.channel.clientSSHHandler!.disconnect(reason: 11, description: "too late") },
+            held: { XCTAssertEqual(clientAuth.heldOffers.count, 1) }
+        )
+        for promise in clientAuth.heldOffers { promise.succeed(nil) }
     }
 
     /// A DISCONNECT from the server reaches the client's pipeline with its reason code and text before
@@ -2613,7 +2722,7 @@ class EndToEndTests: XCTestCase {
         XCTAssertNoThrow(try self.channel.client.pipeline.syncOperations.addHandler(ends))
         let handler = self.channel.clientSSHHandler!
         var mark: Int?
-        ends.onRemoteDisconnect = {
+        ends.onRemoteDisconnect = { _ in
             mark = outbound.log.count
             handler.disconnect(reason: 11, description: "too late")
         }
