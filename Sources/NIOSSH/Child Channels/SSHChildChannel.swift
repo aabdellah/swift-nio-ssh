@@ -978,6 +978,12 @@ extension SSHChildChannel {
         _ message: SSHMessage.ChannelEOFMessage,
         _ promise: EventLoopPromise<Void>?
     ) throws {
+        if self.state.sentEOF, !self.state.sentClose {
+            // The output is closed already, so closing it again succeeds. There is only one EOF to send.
+            promise?.succeed(())
+            return
+        }
+
         try self.state.sendChannelEOF(message)
         self.pendingWritesForMultiplexer.append((.channelEOF(message), promise))
 
