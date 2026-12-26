@@ -1153,6 +1153,92 @@ final class ChildChannelMultiplexerTests: XCTestCase {
         }
     }
 
+    /// An inbound channel that stays open when the peer sends its EOF.
+    private func halfClosableChannel(
+        peerWindowSize: UInt32 = 1 << 24,
+        _ body: (TestHarness, Channel, UInt32) throws -> Void
+    ) throws {
+        var childChannel: Channel?
+        let harness = self.harness { channel, _ in
+            childChannel = channel
+            return channel.setOption(ChannelOptions.allowRemoteHalfClosure, value: true)
+        }
+        defer {
+            harness.finish()
+        }
+
+        XCTAssertNoThrow(
+            try harness.multiplexer.receiveMessage(self.openRequest(channelID: 1, initialWindowSize: peerWindowSize))
+        )
+        let channelID = self.assertChannelOpenConfirmation(harness.flushedMessages.first, recipientChannel: 1)
+        try body(harness, try XCTUnwrap(childChannel), try XCTUnwrap(channelID))
+    }
+
+    /// Closes the output and answers whether the close has succeeded when the call is back.
+    private func outputCloseSucceeds(_ channel: Channel) -> Bool {
+        let succeeded = NIOLoopBoundBox(false, eventLoop: channel.eventLoop)
+        channel.close(mode: .output).whenSuccess { succeeded.value = true }
+        return succeeded.value
+    }
+
+    func testOutputCloseAfterThePeersEOFSendsOurEOF() throws {
+        try self.halfClosableChannel { harness, channel, channelID in
+            XCTAssertNoThrow(try harness.multiplexer.receiveMessage(self.eof(peerChannelID: channelID)))
+
+            XCTAssertTrue(self.outputCloseSucceeds(channel))
+            XCTAssertEqual(harness.flushedMessages.count, 2)
+            self.assertEOF(harness.flushedMessage(1), recipientChannel: 1)
+
+            // The channel is still there: it takes the peer's close and answers it.
+            XCTAssertNoThrow(try harness.multiplexer.receiveMessage(self.close(peerChannelID: channelID)))
+            harness.multiplexer.parentChannelReadComplete()
+            self.assertChannelClose(harness.flushedMessage(2), recipientChannel: 1)
+        }
+    }
+
+    func testASecondOutputCloseSucceedsAndSendsNothing() throws {
+        try self.halfClosableChannel { harness, channel, channelID in
+            XCTAssertTrue(self.outputCloseSucceeds(channel))
+            XCTAssertTrue(self.outputCloseSucceeds(channel))
+            XCTAssertEqual(harness.flushedMessages.count, 2)
+            self.assertEOF(harness.flushedMessage(1), recipientChannel: 1)
+
+            // The peer's EOF is its first, whatever this side has sent.
+            XCTAssertNoThrow(try harness.multiplexer.receiveMessage(self.eof(peerChannelID: channelID)))
+            XCTAssertTrue(self.outputCloseSucceeds(channel))
+            XCTAssertEqual(harness.flushedMessages.count, 2)
+        }
+    }
+
+    /// Our EOF waits behind data the peer's window has no room for. Both closes end once it is out, and it is sent once.
+    func testOutputClosesBehindDataThatWaitsForTheWindow() throws {
+        try self.halfClosableChannel(peerWindowSize: 3) { harness, channel, channelID in
+            let buffer = channel.allocator.buffer(string: "hello")
+            channel.writeAndFlush(SSHChannelData(type: .channel, data: .byteBuffer(buffer)), promise: nil)
+
+            let ends = NIOLoopBoundBox<[ChannelError?]>([], eventLoop: channel.eventLoop)
+            for _ in 0..<2 {
+                channel.close(mode: .output).whenComplete { result in
+                    switch result {
+                    case .success: ends.value.append(nil)
+                    case .failure(let error): ends.value.append(error as? ChannelError)
+                    }
+                }
+            }
+            XCTAssertEqual(harness.flushedMessages.count, 2)
+            XCTAssertEqual(ends.value, [])
+
+            XCTAssertNoThrow(
+                try harness.multiplexer.receiveMessage(self.windowAdjust(peerChannelID: channelID, increment: 100))
+            )
+            harness.multiplexer.parentChannelReadComplete()
+            XCTAssertEqual(harness.flushedMessages.count, 4)
+            self.assertEOF(harness.flushedMessage(3), recipientChannel: 1)
+            // The second close was still queued when the EOF went out, so it ends as every queued write does.
+            XCTAssertEqual(ends.value, [.eof, nil])
+        }
+    }
+
     func testDuplicateCloseFails() throws {
         let harness = self.harnessForbiddingInboundChannels()
         defer {
